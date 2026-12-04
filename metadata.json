@@ -1,0 +1,6 @@
+{
+  "name": "Ezeyhostel ERP",
+  "description": "Multi-tenant Hostel Management ERP — Phase 1 Foundation with Organizations, Branches, 7-Role RBAC, Private Document Vault, Audit Trail, and Automated Security Verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
