@@ -1,98 +1,109 @@
-import { relations } from 'drizzle-orm';
+import crypto from 'node:crypto';
+import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
+  char,
+  datetime,
+  decimal,
+  foreignKey,
   index,
-  integer,
-  jsonb,
-  numeric,
-  pgEnum,
-  pgTable,
+  int,
+  json,
+  mysqlEnum,
+  mysqlTable,
   text,
-  timestamp,
   uniqueIndex,
-  uuid,
-} from 'drizzle-orm/pg-core';
+  varchar,
+} from 'drizzle-orm/mysql-core';
 
-export const orgStatusEnum = pgEnum('org_status', ['active', 'suspended', 'archived']);
-export const branchStatusEnum = pgEnum('branch_status', ['active', 'inactive', 'archived']);
-export const orgRoleEnum = pgEnum('org_role', [
+// Shared timestamp helpers using UTC DATETIME(3) to avoid MySQL 2038 TIMESTAMP limits
+const utcCreatedAt = () =>
+  datetime('created_at', { mode: 'date', fsp: 3 })
+    .default(sql`CURRENT_TIMESTAMP(3)`)
+    .notNull();
+
+const utcUpdatedAt = () =>
+  datetime('updated_at', { mode: 'date', fsp: 3 })
+    .default(sql`CURRENT_TIMESTAMP(3)`)
+    .$onUpdateFn(() => new Date())
+    .notNull();
+
+// ============================================================================
+// PHASE 1 — MULTI-TENANT CORE & GOVERNANCE (USERS, ORGS, BRANCHES, ROLES)
+// ============================================================================
+export const orgStatusValues = ['active', 'suspended', 'archived'] as const;
+export const branchStatusValues = ['active', 'inactive', 'archived'] as const;
+export const orgRoleValues = [
   'organization_owner',
   'manager',
   'warden',
   'kitchen_staff',
   'resident',
   'guardian',
-]);
-export const membershipStatusEnum = pgEnum('membership_status', [
-  'active',
-  'suspended',
-  'revoked',
-]);
-export const fileCategoryEnum = pgEnum('file_category', [
+] as const;
+export const membershipStatusValues = ['active', 'suspended', 'revoked'] as const;
+export const fileCategoryValues = [
   'identity_document',
   'admission_record',
   'billing_document',
   'policy_document',
   'branch_operation',
-]);
-export const fileVisibilityEnum = pgEnum('file_visibility', [
+] as const;
+export const fileVisibilityValues = [
   'org_admin',
   'branch_staff',
   'resident_private',
   'guardian_billing',
-]);
-export const notificationCategoryEnum = pgEnum('notification_category', [
+] as const;
+export const notificationCategoryValues = [
   'system',
   'security',
   'governance',
   'billing',
   'operations',
-]);
-export const notificationPriorityEnum = pgEnum('notification_priority', [
-  'low',
-  'normal',
-  'high',
-  'urgent',
-]);
-export const auditOutcomeEnum = pgEnum('audit_outcome', ['allowed', 'denied', 'error']);
+] as const;
+export const notificationPriorityValues = ['low', 'normal', 'high', 'urgent'] as const;
+export const auditOutcomeValues = ['allowed', 'denied', 'error'] as const;
 
-export const users = pgTable(
+export const users = mysqlTable(
   'users',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    uid: text('uid').notNull().unique(),
-    email: text('email').notNull().unique(),
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    uid: varchar('uid', { length: 191 }).notNull().unique(),
+    email: varchar('email', { length: 191 }).notNull().unique(),
     fullName: text('full_name').notNull(),
-    phone: text('phone'),
+    phone: varchar('phone', { length: 64 }),
     avatarUrl: text('avatar_url'),
     isPlatformSuperAdmin: boolean('is_platform_super_admin').notNull().default(false),
     isActive: boolean('is_active').notNull().default(true),
-    tokenRevokedAfter: timestamp('token_revoked_after', { withTimezone: true }),
-    lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    tokenRevokedAfter: datetime('token_revoked_after', { mode: 'date', fsp: 3 }),
+    lastLoginAt: datetime('last_login_at', { mode: 'date', fsp: 3 }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
-  (table) => [
-    index('users_active_idx').on(table.isActive),
-  ]
+  (table) => [index('users_active_idx').on(table.isActive)]
 );
 
-export const organizations = pgTable(
+export const organizations = mysqlTable(
   'organizations',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    name: text('name').notNull(),
-    slug: text('slug').notNull().unique(),
-    legalName: text('legal_name'),
-    contactEmail: text('contact_email'),
-    contactPhone: text('contact_phone'),
-    timezone: text('timezone').notNull().default('Asia/Kathmandu'),
-    status: orgStatusEnum('status').notNull().default('active'),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    name: varchar('name', { length: 191 }).notNull(),
+    slug: varchar('slug', { length: 128 }).notNull().unique(),
+    legalName: varchar('legal_name', { length: 191 }),
+    contactEmail: varchar('contact_email', { length: 191 }),
+    contactPhone: varchar('contact_phone', { length: 64 }),
+    timezone: varchar('timezone', { length: 64 }).notNull().default('Asia/Kathmandu'),
+    status: mysqlEnum('status', orgStatusValues).notNull().default('active'),
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     index('organizations_status_idx').on(table.status),
@@ -100,25 +111,27 @@ export const organizations = pgTable(
   ]
 );
 
-export const branches = pgTable(
+export const branches = mysqlTable(
   'branches',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    name: text('name').notNull(),
-    code: text('code').notNull(),
+    name: varchar('name', { length: 191 }).notNull(),
+    code: varchar('code', { length: 64 }).notNull(),
     address: text('address'),
-    city: text('city'),
-    country: text('country').notNull().default('Nepal'),
-    phone: text('phone'),
-    status: branchStatusEnum('status').notNull().default('active'),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    city: varchar('city', { length: 128 }),
+    country: varchar('country', { length: 64 }).notNull().default('Nepal'),
+    phone: varchar('phone', { length: 64 }),
+    status: mysqlEnum('status', branchStatusValues).notNull().default('active'),
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('branches_org_code_uq').on(table.organizationId, table.code),
@@ -127,24 +140,26 @@ export const branches = pgTable(
   ]
 );
 
-export const organizationMemberships = pgTable(
+export const organizationMemberships = mysqlTable(
   'organization_memberships',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    userId: uuid('user_id')
+    userId: char('user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    role: orgRoleEnum('role').notNull(),
-    status: membershipStatusEnum('status').notNull().default('active'),
-    grantedByUserId: uuid('granted_by_user_id').references(() => users.id, {
+    role: mysqlEnum('role', orgRoleValues).notNull(),
+    status: mysqlEnum('status', membershipStatusValues).notNull().default('active'),
+    grantedByUserId: char('granted_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    revokedAt: timestamp('revoked_at', { withTimezone: true }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    revokedAt: datetime('revoked_at', { mode: 'date', fsp: 3 }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('org_memberships_org_user_uq').on(table.organizationId, table.userId),
@@ -153,52 +168,63 @@ export const organizationMemberships = pgTable(
   ]
 );
 
-export const membershipBranchScopes = pgTable(
+export const membershipBranchScopes = mysqlTable(
   'membership_branch_scopes',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    membershipId: uuid('membership_id')
-      .notNull()
-      .references(() => organizationMemberships.id, { onDelete: 'cascade' }),
-    branchId: uuid('branch_id')
+    membershipId: char('membership_id', { length: 36 }).notNull(),
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    grantedByUserId: uuid('granted_by_user_id').references(() => users.id, {
+    grantedByUserId: char('granted_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
   },
   (table) => [
+    foreignKey({
+      name: 'mbs_membership_id_fk',
+      columns: [table.membershipId],
+      foreignColumns: [organizationMemberships.id],
+    }).onDelete('cascade'),
     uniqueIndex('membership_branch_scopes_uq').on(table.membershipId, table.branchId),
     index('membership_branch_scopes_org_branch_idx').on(table.organizationId, table.branchId),
   ]
 );
 
-export const secureFiles = pgTable(
+export const secureFiles = mysqlTable(
   'secure_files',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id').references(() => branches.id, { onDelete: 'set null' }),
-    uploadedByUserId: uuid('uploaded_by_user_id')
-      .notNull()
-      .references(() => users.id, { onDelete: 'restrict' }),
-    subjectUserId: uuid('subject_user_id').references(() => users.id, {
+    branchId: char('branch_id', { length: 36 }).references(() => branches.id, {
       onDelete: 'set null',
     }),
-    originalName: text('original_name').notNull(),
-    mimeType: text('mime_type').notNull(),
-    sizeBytes: integer('size_bytes').notNull(),
-    storageKey: text('storage_key').notNull().unique(),
-    category: fileCategoryEnum('category').notNull().default('identity_document'),
-    visibilityScope: fileVisibilityEnum('visibility_scope').notNull().default('branch_staff'),
+    uploadedByUserId: char('uploaded_by_user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    subjectUserId: char('subject_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    originalName: varchar('original_name', { length: 255 }).notNull(),
+    mimeType: varchar('mime_type', { length: 128 }).notNull(),
+    sizeBytes: int('size_bytes').notNull(),
+    storageKey: varchar('storage_key', { length: 191 }).notNull().unique(),
+    category: mysqlEnum('category', fileCategoryValues).notNull().default('identity_document'),
+    visibilityScope: mysqlEnum('visibility_scope', fileVisibilityValues)
+      .notNull()
+      .default('branch_staff'),
     isArchived: boolean('is_archived').notNull().default(false),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
   },
   (table) => [
     index('secure_files_org_branch_idx').on(table.organizationId, table.branchId),
@@ -207,26 +233,30 @@ export const secureFiles = pgTable(
   ]
 );
 
-export const notifications = pgTable(
+export const notifications = mysqlTable(
   'notifications',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id').references(() => branches.id, { onDelete: 'set null' }),
-    recipientUserId: uuid('recipient_user_id')
-      .notNull()
-      .references(() => users.id, { onDelete: 'cascade' }),
-    senderUserId: uuid('sender_user_id').references(() => users.id, {
+    branchId: char('branch_id', { length: 36 }).references(() => branches.id, {
       onDelete: 'set null',
     }),
-    category: notificationCategoryEnum('category').notNull().default('system'),
-    priority: notificationPriorityEnum('priority').notNull().default('normal'),
+    recipientUserId: char('recipient_user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    senderUserId: char('sender_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    category: mysqlEnum('category', notificationCategoryValues).notNull().default('system'),
+    priority: mysqlEnum('priority', notificationPriorityValues).notNull().default('normal'),
     title: text('title').notNull(),
     message: text('message').notNull(),
-    readAt: timestamp('read_at', { withTimezone: true }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    readAt: datetime('read_at', { mode: 'date', fsp: 3 }),
+    createdAt: utcCreatedAt(),
   },
   (table) => [
     index('notifications_recipient_created_idx').on(table.recipientUserId, table.createdAt),
@@ -234,27 +264,34 @@ export const notifications = pgTable(
   ]
 );
 
-export const auditLogs = pgTable(
+export const auditLogs = mysqlTable(
   'audit_logs',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id').references(() => organizations.id, {
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 }).references(() => organizations.id, {
       onDelete: 'set null',
     }),
-    branchId: uuid('branch_id').references(() => branches.id, { onDelete: 'set null' }),
-    actorUserId: uuid('actor_user_id').references(() => users.id, {
+    branchId: char('branch_id', { length: 36 }).references(() => branches.id, {
       onDelete: 'set null',
     }),
-    actorEmail: text('actor_email'),
-    actorRole: text('actor_role').notNull(),
-    action: text('action').notNull(),
-    resourceType: text('resource_type').notNull(),
-    resourceId: text('resource_id'),
-    outcome: auditOutcomeEnum('outcome').notNull().default('allowed'),
-    ipAddress: text('ip_address'),
+    actorUserId: char('actor_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    actorEmail: varchar('actor_email', { length: 191 }),
+    actorRole: varchar('actor_role', { length: 64 }).notNull(),
+    action: varchar('action', { length: 128 }).notNull(),
+    resourceType: varchar('resource_type', { length: 64 }).notNull(),
+    resourceId: varchar('resource_id', { length: 128 }),
+    outcome: mysqlEnum('outcome', auditOutcomeValues).notNull().default('allowed'),
+    ipAddress: varchar('ip_address', { length: 64 }),
     userAgent: text('user_agent'),
-    metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}).notNull(),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    metadata: json('metadata')
+      .$type<Record<string, unknown>>()
+      .$defaultFn(() => ({}))
+      .notNull(),
+    createdAt: utcCreatedAt(),
   },
   (table) => [
     index('audit_logs_org_created_idx').on(table.organizationId, table.createdAt),
@@ -317,51 +354,52 @@ export const membershipBranchScopesRelations = relations(
 // ============================================================================
 // PHASE 2 — HOSTEL SETUP (BUILDINGS, FLOORS, ROOMS, BEDS, PRICING, INVENTORY)
 // ============================================================================
-export const genderPolicyEnum = pgEnum('gender_policy', ['mixed', 'male_only', 'female_only']);
-export const buildingStatusEnum = pgEnum('building_status', ['active', 'maintenance', 'archived']);
-export const roomStatusEnum = pgEnum('room_status', ['active', 'maintenance', 'inactive']);
-export const bedStatusEnum = pgEnum('bed_status', [
+export const genderPolicyValues = ['mixed', 'male_only', 'female_only'] as const;
+export const buildingStatusValues = ['active', 'maintenance', 'archived'] as const;
+export const roomStatusValues = ['active', 'maintenance', 'inactive'] as const;
+export const bedStatusValues = [
   'available',
   'reserved',
   'occupied',
   'maintenance',
   'out_of_service',
-]);
-export const bedAllocationStatusEnum = pgEnum('bed_allocation_status', ['active', 'released']);
-export const assetConditionEnum = pgEnum('asset_condition', [
-  'new',
-  'good',
-  'fair',
-  'damaged',
-  'retired',
-]);
+] as const;
+export const bedAllocationStatusValues = ['active', 'released'] as const;
+export const assetConditionValues = ['new', 'good', 'fair', 'damaged', 'retired'] as const;
 
-export const accommodationCategories = pgTable(
+export const accommodationCategories = mysqlTable(
   'accommodation_categories',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id').references(() => branches.id, { onDelete: 'restrict' }),
-    name: text('name').notNull(),
-    code: text('code').notNull(),
-    defaultCapacity: integer('default_capacity').notNull().default(1),
-    monthlyRent: numeric('monthly_rent', { precision: 12, scale: 2 }).notNull(),
-    securityDeposit: numeric('security_deposit', { precision: 12, scale: 2 })
+    branchId: char('branch_id', { length: 36 }).references(() => branches.id, {
+      onDelete: 'restrict',
+    }),
+    name: varchar('name', { length: 128 }).notNull(),
+    code: varchar('code', { length: 64 }).notNull(),
+    defaultCapacity: int('default_capacity').notNull().default(1),
+    monthlyRent: decimal('monthly_rent', { precision: 12, scale: 2 }).notNull(),
+    securityDeposit: decimal('security_deposit', { precision: 12, scale: 2 })
       .notNull()
       .default('0.00'),
-    admissionFee: numeric('admission_fee', { precision: 12, scale: 2 })
+    admissionFee: decimal('admission_fee', { precision: 12, scale: 2 })
       .notNull()
       .default('0.00'),
-    currency: text('currency').notNull().default('NPR'),
-    amenities: jsonb('amenities').$type<string[]>().default([]).notNull(),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    amenities: json('amenities')
+      .$type<string[]>()
+      .$defaultFn(() => [])
+      .notNull(),
     isActive: boolean('is_active').notNull().default(true),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('accom_cat_org_code_uq').on(table.organizationId, table.code),
@@ -369,27 +407,29 @@ export const accommodationCategories = pgTable(
   ]
 );
 
-export const buildings = pgTable(
+export const buildings = mysqlTable(
   'buildings',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    name: text('name').notNull(),
-    code: text('code').notNull(),
-    genderPolicy: genderPolicyEnum('gender_policy').notNull().default('mixed'),
-    totalFloors: integer('total_floors').notNull().default(1),
+    name: varchar('name', { length: 128 }).notNull(),
+    code: varchar('code', { length: 64 }).notNull(),
+    genderPolicy: mysqlEnum('gender_policy', genderPolicyValues).notNull().default('mixed'),
+    totalFloors: int('total_floors').notNull().default(1),
     addressNotes: text('address_notes'),
-    status: buildingStatusEnum('status').notNull().default('active'),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    status: mysqlEnum('status', buildingStatusValues).notNull().default('active'),
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('buildings_branch_code_uq').on(table.branchId, table.code),
@@ -397,24 +437,26 @@ export const buildings = pgTable(
   ]
 );
 
-export const floors = pgTable(
+export const floors = mysqlTable(
   'floors',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    buildingId: uuid('building_id')
+    buildingId: char('building_id', { length: 36 })
       .notNull()
       .references(() => buildings.id, { onDelete: 'restrict' }),
-    floorNumber: integer('floor_number').notNull(),
-    label: text('label').notNull(),
+    floorNumber: int('floor_number').notNull(),
+    label: varchar('label', { length: 64 }).notNull(),
     isActive: boolean('is_active').notNull().default(true),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('floors_building_number_uq').on(table.buildingId, table.floorNumber),
@@ -422,35 +464,37 @@ export const floors = pgTable(
   ]
 );
 
-export const rooms = pgTable(
+export const rooms = mysqlTable(
   'rooms',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    buildingId: uuid('building_id')
+    buildingId: char('building_id', { length: 36 })
       .notNull()
       .references(() => buildings.id, { onDelete: 'restrict' }),
-    floorId: uuid('floor_id')
+    floorId: char('floor_id', { length: 36 })
       .notNull()
       .references(() => floors.id, { onDelete: 'restrict' }),
-    categoryId: uuid('category_id')
+    categoryId: char('category_id', { length: 36 })
       .notNull()
       .references(() => accommodationCategories.id, { onDelete: 'restrict' }),
-    roomNumber: text('room_number').notNull(),
-    capacity: integer('capacity').notNull(),
-    monthlyRentOverride: numeric('monthly_rent_override', { precision: 12, scale: 2 }),
-    status: roomStatusEnum('status').notNull().default('active'),
+    roomNumber: varchar('room_number', { length: 64 }).notNull(),
+    capacity: int('capacity').notNull(),
+    monthlyRentOverride: decimal('monthly_rent_override', { precision: 12, scale: 2 }),
+    status: mysqlEnum('status', roomStatusValues).notNull().default('active'),
     notes: text('notes'),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('rooms_building_number_uq').on(table.buildingId, table.roomNumber),
@@ -459,29 +503,32 @@ export const rooms = pgTable(
   ]
 );
 
-export const beds = pgTable(
+export const beds = mysqlTable(
   'beds',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    roomId: uuid('room_id')
+    roomId: char('room_id', { length: 36 })
       .notNull()
       .references(() => rooms.id, { onDelete: 'restrict' }),
-    bedCode: text('bed_code').notNull(),
-    monthlyRentOverride: numeric('monthly_rent_override', { precision: 12, scale: 2 }),
-    status: bedStatusEnum('status').notNull().default('available'),
-    currentOccupantUserId: uuid('current_occupant_user_id').references(() => users.id, {
-      onDelete: 'set null',
-    }),
-    occupiedAt: timestamp('occupied_at', { withTimezone: true }),
+    bedCode: varchar('bed_code', { length: 64 }).notNull(),
+    monthlyRentOverride: decimal('monthly_rent_override', { precision: 12, scale: 2 }),
+    status: mysqlEnum('status', bedStatusValues).notNull().default('available'),
+    currentOccupantUserId: char('current_occupant_user_id', { length: 36 }).references(
+      () => users.id,
+      { onDelete: 'set null' }
+    ),
+    occupiedAt: datetime('occupied_at', { mode: 'date', fsp: 3 }),
     notes: text('notes'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('beds_room_code_uq').on(table.roomId, table.bedCode),
@@ -490,38 +537,42 @@ export const beds = pgTable(
   ]
 );
 
-export const bedAllocations = pgTable(
+export const bedAllocations = mysqlTable(
   'bed_allocations',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    bedId: uuid('bed_id')
+    bedId: char('bed_id', { length: 36 })
       .notNull()
       .references(() => beds.id, { onDelete: 'restrict' }),
-    roomId: uuid('room_id')
+    roomId: char('room_id', { length: 36 })
       .notNull()
       .references(() => rooms.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    allocatedByUserId: uuid('allocated_by_user_id').references(() => users.id, {
+    allocatedByUserId: char('allocated_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    status: bedAllocationStatusEnum('status').notNull().default('active'),
-    // Non-null while active, set to NULL on release: enforces database-level uniqueness against double-booking
-    activeBedLock: uuid('active_bed_lock').unique(),
-    activeResidentLock: text('active_resident_lock').unique(),
-    effectiveMonthlyRent: numeric('effective_monthly_rent', {
+    status: mysqlEnum('status', bedAllocationStatusValues).notNull().default('active'),
+    // Non-null while active, set to NULL on release: InnoDB allows multiple NULLs while preventing double-booking
+    activeBedLock: char('active_bed_lock', { length: 36 }).unique(),
+    activeResidentLock: varchar('active_resident_lock', { length: 128 }).unique(),
+    effectiveMonthlyRent: decimal('effective_monthly_rent', {
       precision: 12,
       scale: 2,
     }).notNull(),
-    startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
-    releasedAt: timestamp('released_at', { withTimezone: true }),
+    startedAt: datetime('started_at', { mode: 'date', fsp: 3 })
+      .default(sql`CURRENT_TIMESTAMP(3)`)
+      .notNull(),
+    releasedAt: datetime('released_at', { mode: 'date', fsp: 3 }),
     releaseReason: text('release_reason'),
   },
   (table) => [
@@ -530,30 +581,34 @@ export const bedAllocations = pgTable(
   ]
 );
 
-export const propertyInventoryItems = pgTable(
+export const propertyInventoryItems = mysqlTable(
   'property_inventory_items',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    buildingId: uuid('building_id').references(() => buildings.id, { onDelete: 'set null' }),
-    roomId: uuid('room_id').references(() => rooms.id, { onDelete: 'set null' }),
-    assetTag: text('asset_tag').notNull(),
-    name: text('name').notNull(),
-    category: text('category').notNull(),
-    quantity: integer('quantity').notNull().default(1),
-    unitCost: numeric('unit_cost', { precision: 12, scale: 2 }).notNull().default('0.00'),
-    condition: assetConditionEnum('condition').notNull().default('good'),
-    notes: text('notes'),
-    updatedByUserId: uuid('updated_by_user_id').references(() => users.id, {
+    buildingId: char('building_id', { length: 36 }).references(() => buildings.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    roomId: char('room_id', { length: 36 }).references(() => rooms.id, { onDelete: 'set null' }),
+    assetTag: varchar('asset_tag', { length: 64 }).notNull(),
+    name: varchar('name', { length: 191 }).notNull(),
+    category: varchar('category', { length: 64 }).notNull(),
+    quantity: int('quantity').notNull().default(1),
+    unitCost: decimal('unit_cost', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    condition: mysqlEnum('condition', assetConditionValues).notNull().default('good'),
+    notes: text('notes'),
+    updatedByUserId: char('updated_by_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('prop_inv_org_tag_uq').on(table.organizationId, table.assetTag),
@@ -565,7 +620,7 @@ export const propertyInventoryItems = pgTable(
 // ============================================================================
 // PHASE 3 — ADMISSION LIFECYCLE (APPLICATIONS, RESIDENTS, GUARDIANS, EVENTS)
 // ============================================================================
-export const admissionStatusEnum = pgEnum('admission_status', [
+export const admissionStatusValues = [
   'submitted',
   'under_review',
   'approved',
@@ -573,16 +628,16 @@ export const admissionStatusEnum = pgEnum('admission_status', [
   'rejected',
   'withdrawn',
   'checked_out',
-]);
-export const kycStatusEnum = pgEnum('kyc_status', ['pending', 'verified', 'rejected']);
-export const residentStatusEnum = pgEnum('resident_status', [
+] as const;
+export const kycStatusValues = ['pending', 'verified', 'rejected'] as const;
+export const residentStatusValues = [
   'onboarding',
   'active',
   'notice_period',
   'checked_out',
-]);
-export const guardianLinkStatusEnum = pgEnum('guardian_link_status', ['active', 'revoked']);
-export const lifecycleEventTypeEnum = pgEnum('lifecycle_event_type', [
+] as const;
+export const guardianLinkStatusValues = ['active', 'revoked'] as const;
+export const lifecycleEventTypeValues = [
   'application_submitted',
   'kyc_updated',
   'application_approved',
@@ -594,153 +649,168 @@ export const lifecycleEventTypeEnum = pgEnum('lifecycle_event_type', [
   'checked_out',
   'guardian_linked',
   'guardian_revoked',
-]);
+] as const;
 
-export const admissionApplications = pgTable(
+export const admissionApplications = mysqlTable(
   'admission_applications',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    applicationCode: text('application_code').notNull(),
-    applicantUserId: uuid('applicant_user_id').references(() => users.id, {
+    applicationCode: varchar('application_code', { length: 64 }).notNull(),
+    applicantUserId: char('applicant_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    applicantName: text('applicant_name').notNull(),
-    applicantEmail: text('applicant_email').notNull(),
-    applicantPhone: text('applicant_phone'),
-    gender: text('gender').notNull().default('unspecified'),
-    institutionOrEmployer: text('institution_or_employer'),
-    emergencyContactName: text('emergency_contact_name').notNull(),
-    emergencyContactPhone: text('emergency_contact_phone').notNull(),
-    preferredCategoryId: uuid('preferred_category_id').references(
-      () => accommodationCategories.id,
+    applicantName: varchar('applicant_name', { length: 191 }).notNull(),
+    applicantEmail: varchar('applicant_email', { length: 191 }).notNull(),
+    applicantPhone: varchar('applicant_phone', { length: 64 }),
+    gender: varchar('gender', { length: 32 }).notNull().default('unspecified'),
+    institutionOrEmployer: varchar('institution_or_employer', { length: 191 }),
+    emergencyContactName: varchar('emergency_contact_name', { length: 191 }).notNull(),
+    emergencyContactPhone: varchar('emergency_contact_phone', { length: 64 }).notNull(),
+    preferredCategoryId: char('preferred_category_id', { length: 36 }),
+    plannedMoveInDate: varchar('planned_move_in_date', { length: 32 }).notNull(),
+    agreedMonthlyRent: decimal('agreed_monthly_rent', { precision: 12, scale: 2 }).notNull(),
+    securityDeposit: decimal('security_deposit', { precision: 12, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    admissionFee: decimal('admission_fee', { precision: 12, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    kycDocumentType: varchar('kyc_document_type', { length: 64 }),
+    kycDocumentRef: varchar('kyc_document_ref', { length: 128 }),
+    kycFileId: char('kyc_file_id', { length: 36 }).references(() => secureFiles.id, {
+      onDelete: 'set null',
+    }),
+    kycStatus: mysqlEnum('kyc_status', kycStatusValues).notNull().default('pending'),
+    kycVerifiedByUserId: char('kyc_verified_by_user_id', { length: 36 }).references(
+      () => users.id,
       { onDelete: 'set null' }
     ),
-    plannedMoveInDate: text('planned_move_in_date').notNull(),
-    agreedMonthlyRent: numeric('agreed_monthly_rent', { precision: 12, scale: 2 }).notNull(),
-    securityDeposit: numeric('security_deposit', { precision: 12, scale: 2 })
-      .notNull()
-      .default('0.00'),
-    admissionFee: numeric('admission_fee', { precision: 12, scale: 2 })
-      .notNull()
-      .default('0.00'),
-    currency: text('currency').notNull().default('NPR'),
-    kycDocumentType: text('kyc_document_type'),
-    kycDocumentRef: text('kyc_document_ref'),
-    kycFileId: uuid('kyc_file_id').references(() => secureFiles.id, { onDelete: 'set null' }),
-    kycStatus: kycStatusEnum('kyc_status').notNull().default('pending'),
-    kycVerifiedByUserId: uuid('kyc_verified_by_user_id').references(() => users.id, {
-      onDelete: 'set null',
-    }),
-    kycVerifiedAt: timestamp('kyc_verified_at', { withTimezone: true }),
-    status: admissionStatusEnum('status').notNull().default('submitted'),
+    kycVerifiedAt: datetime('kyc_verified_at', { mode: 'date', fsp: 3 }),
+    status: mysqlEnum('status', admissionStatusValues).notNull().default('submitted'),
     reviewNotes: text('review_notes'),
-    reviewedByUserId: uuid('reviewed_by_user_id').references(() => users.id, {
+    reviewedByUserId: char('reviewed_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
-    checkedInAt: timestamp('checked_in_at', { withTimezone: true }),
-    checkedInBedId: uuid('checked_in_bed_id').references(() => beds.id, {
+    reviewedAt: datetime('reviewed_at', { mode: 'date', fsp: 3 }),
+    checkedInAt: datetime('checked_in_at', { mode: 'date', fsp: 3 }),
+    checkedInBedId: char('checked_in_bed_id', { length: 36 }).references(() => beds.id, {
       onDelete: 'set null',
     }),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
+    foreignKey({
+      name: 'adm_app_pref_cat_id_fk',
+      columns: [table.preferredCategoryId],
+      foreignColumns: [accommodationCategories.id],
+    }).onDelete('set null'),
     uniqueIndex('adm_app_org_code_uq').on(table.organizationId, table.applicationCode),
     index('adm_app_org_branch_status_idx').on(table.organizationId, table.branchId, table.status),
     index('adm_app_email_idx').on(table.organizationId, table.applicantEmail),
   ]
 );
 
-export const residentProfiles = pgTable(
+export const residentProfiles = mysqlTable(
   'resident_profiles',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    userId: uuid('user_id')
+    userId: char('user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    residentCode: text('resident_code').notNull(),
-    admissionApplicationId: uuid('admission_application_id').references(
-      () => admissionApplications.id,
-      { onDelete: 'set null' }
-    ),
-    status: residentStatusEnum('status').notNull().default('onboarding'),
-    gender: text('gender').notNull().default('unspecified'),
-    institutionOrEmployer: text('institution_or_employer'),
-    emergencyContactName: text('emergency_contact_name').notNull(),
-    emergencyContactPhone: text('emergency_contact_phone').notNull(),
-    idDocumentType: text('id_document_type'),
-    idDocumentRef: text('id_document_ref'),
-    kycStatus: kycStatusEnum('kyc_status').notNull().default('pending'),
-    kycFileId: uuid('kyc_file_id').references(() => secureFiles.id, { onDelete: 'set null' }),
-    checkInDate: timestamp('check_in_date', { withTimezone: true }),
-    noticeDate: timestamp('notice_date', { withTimezone: true }),
-    expectedCheckOutDate: text('expected_check_out_date'),
-    checkedOutAt: timestamp('checked_out_at', { withTimezone: true }),
-    agreedMonthlyRent: numeric('agreed_monthly_rent', { precision: 12, scale: 2 })
+    residentCode: varchar('resident_code', { length: 64 }).notNull(),
+    admissionApplicationId: char('admission_application_id', { length: 36 }),
+    status: mysqlEnum('status', residentStatusValues).notNull().default('onboarding'),
+    gender: varchar('gender', { length: 32 }).notNull().default('unspecified'),
+    institutionOrEmployer: varchar('institution_or_employer', { length: 191 }),
+    emergencyContactName: varchar('emergency_contact_name', { length: 191 }).notNull(),
+    emergencyContactPhone: varchar('emergency_contact_phone', { length: 64 }).notNull(),
+    idDocumentType: varchar('id_document_type', { length: 64 }),
+    idDocumentRef: varchar('id_document_ref', { length: 128 }),
+    kycStatus: mysqlEnum('kyc_status', kycStatusValues).notNull().default('pending'),
+    kycFileId: char('kyc_file_id', { length: 36 }).references(() => secureFiles.id, {
+      onDelete: 'set null',
+    }),
+    checkInDate: datetime('check_in_date', { mode: 'date', fsp: 3 }),
+    noticeDate: datetime('notice_date', { mode: 'date', fsp: 3 }),
+    expectedCheckOutDate: varchar('expected_check_out_date', { length: 32 }),
+    checkedOutAt: datetime('checked_out_at', { mode: 'date', fsp: 3 }),
+    agreedMonthlyRent: decimal('agreed_monthly_rent', { precision: 12, scale: 2 })
       .notNull()
       .default('0.00'),
-    securityDepositHeld: numeric('security_deposit_held', { precision: 12, scale: 2 })
+    securityDepositHeld: decimal('security_deposit_held', { precision: 12, scale: 2 })
       .notNull()
       .default('0.00'),
-    depositRefundedAmount: numeric('deposit_refunded_amount', { precision: 12, scale: 2 }),
-    manualDeductionAmount: numeric('manual_deduction_amount', { precision: 12, scale: 2 }),
-    currency: text('currency').notNull().default('NPR'),
+    depositRefundedAmount: decimal('deposit_refunded_amount', { precision: 12, scale: 2 }),
+    manualDeductionAmount: decimal('manual_deduction_amount', { precision: 12, scale: 2 }),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
     checkOutNotes: text('check_out_notes'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
+    foreignKey({
+      name: 'res_prof_adm_app_id_fk',
+      columns: [table.admissionApplicationId],
+      foreignColumns: [admissionApplications.id],
+    }).onDelete('set null'),
     uniqueIndex('res_prof_org_user_uq').on(table.organizationId, table.userId),
     uniqueIndex('res_prof_org_code_uq').on(table.organizationId, table.residentCode),
     index('res_prof_org_branch_status_idx').on(table.organizationId, table.branchId, table.status),
   ]
 );
 
-export const residentGuardianLinks = pgTable(
+export const residentGuardianLinks = mysqlTable(
   'resident_guardian_links',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    guardianUserId: uuid('guardian_user_id')
+    guardianUserId: char('guardian_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    relationshipType: text('relationship_type').notNull(),
+    relationshipType: varchar('relationship_type', { length: 64 }).notNull(),
     isPrimary: boolean('is_primary').notNull().default(true),
-    status: guardianLinkStatusEnum('status').notNull().default('active'),
-    linkedByUserId: uuid('linked_by_user_id').references(() => users.id, {
+    status: mysqlEnum('status', guardianLinkStatusValues).notNull().default('active'),
+    linkedByUserId: char('linked_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    revokedByUserId: uuid('revoked_by_user_id').references(() => users.id, {
+    revokedByUserId: char('revoked_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    revokedAt: datetime('revoked_at', { mode: 'date', fsp: 3 }),
     notes: text('notes'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('res_guard_org_pair_uq').on(
@@ -753,33 +823,40 @@ export const residentGuardianLinks = pgTable(
   ]
 );
 
-export const residentLifecycleEvents = pgTable(
+export const residentLifecycleEvents = mysqlTable(
   'resident_lifecycle_events',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id').references(() => users.id, {
+    residentUserId: char('resident_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    admissionApplicationId: uuid('admission_application_id').references(
-      () => admissionApplications.id,
-      { onDelete: 'set null' }
-    ),
-    eventType: lifecycleEventTypeEnum('event_type').notNull(),
-    actorUserId: uuid('actor_user_id').references(() => users.id, {
+    admissionApplicationId: char('admission_application_id', { length: 36 }),
+    eventType: mysqlEnum('event_type', lifecycleEventTypeValues).notNull(),
+    actorUserId: char('actor_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    actorEmail: text('actor_email'),
+    actorEmail: varchar('actor_email', { length: 191 }),
     summary: text('summary').notNull(),
-    metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}).notNull(),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    metadata: json('metadata')
+      .$type<Record<string, unknown>>()
+      .$defaultFn(() => ({}))
+      .notNull(),
+    createdAt: utcCreatedAt(),
   },
   (table) => [
+    foreignKey({
+      name: 'res_life_adm_app_id_fk',
+      columns: [table.admissionApplicationId],
+      foreignColumns: [admissionApplications.id],
+    }).onDelete('set null'),
     index('res_life_org_created_idx').on(table.organizationId, table.createdAt),
     index('res_life_resident_idx').on(table.organizationId, table.residentUserId),
   ]
@@ -788,25 +865,20 @@ export const residentLifecycleEvents = pgTable(
 // ============================================================================
 // PHASE 4 — FINANCIAL OPERATIONS (INVOICES, ADJUSTMENTS, PAYMENTS, EXPENSES)
 // ============================================================================
-export const invoiceTypeEnum = pgEnum('invoice_type', [
+export const invoiceTypeValues = [
   'monthly_rent',
   'admission_fee',
   'security_deposit',
   'utility',
   'other',
-]);
-export const invoiceStatusEnum = pgEnum('invoice_status', [
-  'unpaid',
-  'partial',
-  'paid',
-  'void',
-]);
-export const adjustmentTypeEnum = pgEnum('adjustment_type', [
+] as const;
+export const invoiceStatusValues = ['unpaid', 'partial', 'paid', 'void'] as const;
+export const adjustmentTypeValues = [
   'manual_charge',
   'manual_discount',
   'manual_credit',
-]);
-export const paymentMethodEnum = pgEnum('payment_method', [
+] as const;
+export const paymentMethodValues = [
   'cash',
   'bank_transfer',
   'esewa',
@@ -814,8 +886,8 @@ export const paymentMethodEnum = pgEnum('payment_method', [
   'fonepay',
   'card',
   'cheque',
-]);
-export const expenseCategoryEnum = pgEnum('expense_category', [
+] as const;
+export const expenseCategoryValues = [
   'utilities',
   'maintenance',
   'kitchen_supplies',
@@ -825,53 +897,49 @@ export const expenseCategoryEnum = pgEnum('expense_category', [
   'security',
   'internet',
   'other',
-]);
-export const expenseStatusEnum = pgEnum('expense_status', [
-  'recorded',
-  'approved',
-  'voided',
-]);
+] as const;
+export const expenseStatusValues = ['recorded', 'approved', 'voided'] as const;
 
-export const invoices = pgTable(
+export const invoices = mysqlTable(
   'invoices',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    invoiceNumber: text('invoice_number').notNull(),
-    residentProfileId: uuid('resident_profile_id')
-      .notNull()
-      .references(() => residentProfiles.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    invoiceNumber: varchar('invoice_number', { length: 64 }).notNull(),
+    residentProfileId: char('resident_profile_id', { length: 36 }).notNull(),
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    invoiceType: invoiceTypeEnum('invoice_type').notNull().default('monthly_rent'),
-    billingMonth: text('billing_month'),
+    invoiceType: mysqlEnum('invoice_type', invoiceTypeValues).notNull().default('monthly_rent'),
+    billingMonth: varchar('billing_month', { length: 32 }),
     // Non-null for active monthly_rent invoices; cleared to NULL when voided -> DB-level idempotency
-    monthlyRentLock: text('monthly_rent_lock').unique(),
-    issueDate: text('issue_date').notNull(),
-    dueDate: text('due_date').notNull(),
-    currency: text('currency').notNull().default('NPR'),
-    baseAmount: numeric('base_amount', { precision: 12, scale: 2 }).notNull(),
-    adjustmentAmount: numeric('adjustment_amount', { precision: 12, scale: 2 })
+    monthlyRentLock: varchar('monthly_rent_lock', { length: 128 }).unique(),
+    issueDate: varchar('issue_date', { length: 32 }).notNull(),
+    dueDate: varchar('due_date', { length: 32 }).notNull(),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    baseAmount: decimal('base_amount', { precision: 12, scale: 2 }).notNull(),
+    adjustmentAmount: decimal('adjustment_amount', { precision: 12, scale: 2 })
       .notNull()
       .default('0.00'),
-    totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).notNull(),
-    paidAmount: numeric('paid_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-    balanceDue: numeric('balance_due', { precision: 12, scale: 2 }).notNull(),
-    status: invoiceStatusEnum('status').notNull().default('unpaid'),
+    totalAmount: decimal('total_amount', { precision: 12, scale: 2 }).notNull(),
+    paidAmount: decimal('paid_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    balanceDue: decimal('balance_due', { precision: 12, scale: 2 }).notNull(),
+    status: mysqlEnum('status', invoiceStatusValues).notNull().default('unpaid'),
     notes: text('notes'),
-    voidedAt: timestamp('voided_at', { withTimezone: true }),
+    voidedAt: datetime('voided_at', { mode: 'date', fsp: 3 }),
     voidReason: text('void_reason'),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('invoices_org_number_uq').on(table.organizationId, table.invoiceNumber),
@@ -881,28 +949,30 @@ export const invoices = pgTable(
   ]
 );
 
-export const invoiceAdjustments = pgTable(
+export const invoiceAdjustments = mysqlTable(
   'invoice_adjustments',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    invoiceId: uuid('invoice_id')
+    invoiceId: char('invoice_id', { length: 36 })
       .notNull()
       .references(() => invoices.id, { onDelete: 'restrict' }),
-    adjustmentType: adjustmentTypeEnum('adjustment_type').notNull(),
-    amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
-    signedDelta: numeric('signed_delta', { precision: 12, scale: 2 }).notNull(),
+    adjustmentType: mysqlEnum('adjustment_type', adjustmentTypeValues).notNull(),
+    amount: decimal('amount', { precision: 12, scale: 2 }).notNull(),
+    signedDelta: decimal('signed_delta', { precision: 12, scale: 2 }).notNull(),
     reason: text('reason').notNull(),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdByEmail: text('created_by_email'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    createdByEmail: varchar('created_by_email', { length: 191 }),
+    createdAt: utcCreatedAt(),
   },
   (table) => [
     index('inv_adj_invoice_idx').on(table.invoiceId),
@@ -910,34 +980,38 @@ export const invoiceAdjustments = pgTable(
   ]
 );
 
-export const payments = pgTable(
+export const payments = mysqlTable(
   'payments',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    invoiceId: uuid('invoice_id')
+    invoiceId: char('invoice_id', { length: 36 })
       .notNull()
       .references(() => invoices.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    receiptNumber: text('receipt_number').notNull(),
-    amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
-    currency: text('currency').notNull().default('NPR'),
-    paymentMethod: paymentMethodEnum('payment_method').notNull().default('cash'),
-    referenceNumber: text('reference_number'),
-    paidAt: timestamp('paid_at', { withTimezone: true }).defaultNow().notNull(),
+    receiptNumber: varchar('receipt_number', { length: 64 }).notNull(),
+    amount: decimal('amount', { precision: 12, scale: 2 }).notNull(),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    paymentMethod: mysqlEnum('payment_method', paymentMethodValues).notNull().default('cash'),
+    referenceNumber: varchar('reference_number', { length: 128 }),
+    paidAt: datetime('paid_at', { mode: 'date', fsp: 3 })
+      .default(sql`CURRENT_TIMESTAMP(3)`)
+      .notNull(),
     notes: text('notes'),
-    recordedByUserId: uuid('recorded_by_user_id').references(() => users.id, {
+    recordedByUserId: char('recorded_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    recordedByEmail: text('recorded_by_email'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    recordedByEmail: varchar('recorded_by_email', { length: 191 }),
+    createdAt: utcCreatedAt(),
   },
   (table) => [
     uniqueIndex('payments_org_receipt_uq').on(table.organizationId, table.receiptNumber),
@@ -947,39 +1021,45 @@ export const payments = pgTable(
   ]
 );
 
-export const expenses = pgTable(
+export const expenses = mysqlTable(
   'expenses',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    expenseCode: text('expense_code').notNull(),
-    category: expenseCategoryEnum('category').notNull().default('other'),
-    title: text('title').notNull(),
-    vendorName: text('vendor_name'),
-    amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
-    currency: text('currency').notNull().default('NPR'),
-    expenseDate: text('expense_date').notNull(),
-    paymentMethod: paymentMethodEnum('payment_method').notNull().default('cash'),
-    receiptFileId: uuid('receipt_file_id').references(() => secureFiles.id, {
+    expenseCode: varchar('expense_code', { length: 64 }).notNull(),
+    category: mysqlEnum('category', expenseCategoryValues).notNull().default('other'),
+    title: varchar('title', { length: 191 }).notNull(),
+    vendorName: varchar('vendor_name', { length: 191 }),
+    amount: decimal('amount', { precision: 12, scale: 2 }).notNull(),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    expenseDate: varchar('expense_date', { length: 32 }).notNull(),
+    paymentMethod: mysqlEnum('payment_method', paymentMethodValues).notNull().default('cash'),
+    receiptFileId: char('receipt_file_id', { length: 36 }).references(() => secureFiles.id, {
       onDelete: 'set null',
     }),
-    status: expenseStatusEnum('status').notNull().default('recorded'),
+    status: mysqlEnum('status', expenseStatusValues).notNull().default('recorded'),
     notes: text('notes'),
-    recordedByUserId: uuid('recorded_by_user_id').references(() => users.id, {
+    recordedByUserId: char('recorded_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    recordedByEmail: text('recorded_by_email'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    recordedByEmail: varchar('recorded_by_email', { length: 191 }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('expenses_org_code_uq').on(table.organizationId, table.expenseCode),
-    index('expenses_org_branch_date_idx').on(table.organizationId, table.branchId, table.expenseDate),
+    index('expenses_org_branch_date_idx').on(
+      table.organizationId,
+      table.branchId,
+      table.expenseDate
+    ),
     index('expenses_category_idx').on(table.organizationId, table.category),
   ]
 );
@@ -987,14 +1067,8 @@ export const expenses = pgTable(
 // ============================================================================
 // PHASE 5 — KITCHEN & MEAL OPERATIONS (SCHEDULES, MENUS, DIETARY, MANUAL STOCK)
 // ============================================================================
-export const mealTypeEnum = pgEnum('meal_type', [
-  'breakfast',
-  'lunch',
-  'snacks',
-  'dinner',
-]);
-
-export const dietaryTypeEnum = pgEnum('dietary_type', [
+export const mealTypeValues = ['breakfast', 'lunch', 'snacks', 'dinner'] as const;
+export const dietaryTypeValues = [
   'standard',
   'vegetarian',
   'vegan',
@@ -1002,14 +1076,9 @@ export const dietaryTypeEnum = pgEnum('dietary_type', [
   'jain',
   'gluten_free',
   'custom',
-]);
-
-export const mealPreferenceDecisionEnum = pgEnum('meal_preference_decision', [
-  'opted_in',
-  'skipped',
-]);
-
-export const kitchenStockCategoryEnum = pgEnum('kitchen_stock_category', [
+] as const;
+export const mealPreferenceDecisionValues = ['opted_in', 'skipped'] as const;
+export const kitchenStockCategoryValues = [
   'grains_pulses',
   'vegetables_fruits',
   'dairy_eggs',
@@ -1018,36 +1087,37 @@ export const kitchenStockCategoryEnum = pgEnum('kitchen_stock_category', [
   'beverages',
   'fuel_packaging',
   'other',
-]);
-
-export const kitchenStockMovementTypeEnum = pgEnum('kitchen_stock_movement_type', [
+] as const;
+export const kitchenStockMovementTypeValues = [
   'restock_in',
   'manual_consumption_out',
   'wastage_out',
   'audit_adjustment',
-]);
+] as const;
 
-export const mealSchedules = pgTable(
+export const mealSchedules = mysqlTable(
   'meal_schedules',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    mealType: mealTypeEnum('meal_type').notNull(),
-    startTime: text('start_time').notNull(),
-    endTime: text('end_time').notNull(),
-    cutoffMinutesBefore: integer('cutoff_minutes_before').notNull().default(60),
+    mealType: mysqlEnum('meal_type', mealTypeValues).notNull(),
+    startTime: varchar('start_time', { length: 32 }).notNull(),
+    endTime: varchar('end_time', { length: 32 }).notNull(),
+    cutoffMinutesBefore: int('cutoff_minutes_before').notNull().default(60),
     isActive: boolean('is_active').notNull().default(true),
     notes: text('notes'),
-    updatedByUserId: uuid('updated_by_user_id').references(() => users.id, {
+    updatedByUserId: char('updated_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('meal_schedules_branch_type_uq').on(table.branchId, table.mealType),
@@ -1055,29 +1125,31 @@ export const mealSchedules = pgTable(
   ]
 );
 
-export const mealMenuPlans = pgTable(
+export const mealMenuPlans = mysqlTable(
   'meal_menu_plans',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    menuDate: text('menu_date').notNull(),
-    mealType: mealTypeEnum('meal_type').notNull(),
-    title: text('title').notNull(),
+    menuDate: varchar('menu_date', { length: 32 }).notNull(),
+    mealType: mysqlEnum('meal_type', mealTypeValues).notNull(),
+    title: varchar('title', { length: 191 }).notNull(),
     description: text('description'),
-    dietaryTags: text('dietary_tags').notNull().default('standard'),
+    dietaryTags: varchar('dietary_tags', { length: 191 }).notNull().default('standard'),
     isVegetarian: boolean('is_vegetarian').notNull().default(true),
     isSpecial: boolean('is_special').notNull().default(false),
     notes: text('notes'),
-    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('meal_menu_branch_date_type_uq').on(
@@ -1089,57 +1161,64 @@ export const mealMenuPlans = pgTable(
   ]
 );
 
-export const residentDietaryPreferences = pgTable(
+export const residentDietaryPreferences = mysqlTable(
   'resident_dietary_preferences',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    residentProfileId: uuid('resident_profile_id')
-      .notNull()
-      .references(() => residentProfiles.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    residentProfileId: char('resident_profile_id', { length: 36 }).notNull(),
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    dietaryType: dietaryTypeEnum('dietary_type').notNull().default('standard'),
+    dietaryType: mysqlEnum('dietary_type', dietaryTypeValues).notNull().default('standard'),
     allergies: text('allergies'),
     specialNotes: text('special_notes'),
     defaultOptIn: boolean('default_opt_in').notNull().default(true),
-    updatedByUserId: uuid('updated_by_user_id').references(() => users.id, {
+    updatedByUserId: char('updated_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
+    foreignKey({
+      name: 'res_diet_profile_id_fk',
+      columns: [table.residentProfileId],
+      foreignColumns: [residentProfiles.id],
+    }).onDelete('restrict'),
     uniqueIndex('res_dietary_org_user_uq').on(table.organizationId, table.residentUserId),
     index('res_dietary_org_branch_idx').on(table.organizationId, table.branchId),
   ]
 );
 
-export const mealOptOuts = pgTable(
+export const mealOptOuts = mysqlTable(
   'meal_opt_outs',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    mealDate: text('meal_date').notNull(),
-    mealType: mealTypeEnum('meal_type').notNull(),
-    decision: mealPreferenceDecisionEnum('decision').notNull().default('opted_in'),
+    mealDate: varchar('meal_date', { length: 32 }).notNull(),
+    mealType: mysqlEnum('meal_type', mealTypeValues).notNull(),
+    decision: mysqlEnum('decision', mealPreferenceDecisionValues).notNull().default('opted_in'),
     reason: text('reason'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('meal_opt_outs_user_date_type_uq').on(
@@ -1148,38 +1227,44 @@ export const mealOptOuts = pgTable(
       table.mealDate,
       table.mealType
     ),
-    index('meal_opt_outs_branch_date_idx').on(table.organizationId, table.branchId, table.mealDate),
+    index('meal_opt_outs_branch_date_idx').on(
+      table.organizationId,
+      table.branchId,
+      table.mealDate
+    ),
   ]
 );
 
-export const kitchenStockItems = pgTable(
+export const kitchenStockItems = mysqlTable(
   'kitchen_stock_items',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    itemCode: text('item_code').notNull(),
-    name: text('name').notNull(),
-    category: kitchenStockCategoryEnum('category').notNull().default('other'),
-    unit: text('unit').notNull().default('kg'),
-    quantityOnHand: numeric('quantity_on_hand', { precision: 12, scale: 3 })
+    itemCode: varchar('item_code', { length: 64 }).notNull(),
+    name: varchar('name', { length: 191 }).notNull(),
+    category: mysqlEnum('category', kitchenStockCategoryValues).notNull().default('other'),
+    unit: varchar('unit', { length: 32 }).notNull().default('kg'),
+    quantityOnHand: decimal('quantity_on_hand', { precision: 12, scale: 3 })
       .notNull()
       .default('0.000'),
-    reorderLevel: numeric('reorder_level', { precision: 12, scale: 3 })
+    reorderLevel: decimal('reorder_level', { precision: 12, scale: 3 })
       .notNull()
       .default('5.000'),
-    lastUnitCost: numeric('last_unit_cost', { precision: 12, scale: 2 })
+    lastUnitCost: decimal('last_unit_cost', { precision: 12, scale: 2 })
       .notNull()
       .default('0.00'),
-    currency: text('currency').notNull().default('NPR'),
-    storageLocation: text('storage_location'),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    storageLocation: varchar('storage_location', { length: 128 }),
     notes: text('notes'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('kitchen_stock_org_code_uq').on(table.organizationId, table.itemCode),
@@ -1187,29 +1272,31 @@ export const kitchenStockItems = pgTable(
   ]
 );
 
-export const kitchenStockMovements = pgTable(
+export const kitchenStockMovements = mysqlTable(
   'kitchen_stock_movements',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    stockItemId: uuid('stock_item_id')
+    stockItemId: char('stock_item_id', { length: 36 })
       .notNull()
       .references(() => kitchenStockItems.id, { onDelete: 'restrict' }),
-    movementType: kitchenStockMovementTypeEnum('movement_type').notNull(),
-    quantityDelta: numeric('quantity_delta', { precision: 12, scale: 3 }).notNull(),
-    balanceAfter: numeric('balance_after', { precision: 12, scale: 3 }).notNull(),
-    unitCost: numeric('unit_cost', { precision: 12, scale: 2 }),
+    movementType: mysqlEnum('movement_type', kitchenStockMovementTypeValues).notNull(),
+    quantityDelta: decimal('quantity_delta', { precision: 12, scale: 3 }).notNull(),
+    balanceAfter: decimal('balance_after', { precision: 12, scale: 3 }).notNull(),
+    unitCost: decimal('unit_cost', { precision: 12, scale: 2 }),
     reason: text('reason').notNull(),
-    recordedByUserId: uuid('recorded_by_user_id').references(() => users.id, {
+    recordedByUserId: char('recorded_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    recordedByEmail: text('recorded_by_email'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    recordedByEmail: varchar('recorded_by_email', { length: 191 }),
+    createdAt: utcCreatedAt(),
   },
   (table) => [
     index('kitchen_mov_item_idx').on(table.stockItemId, table.createdAt),
@@ -1219,106 +1306,104 @@ export const kitchenStockMovements = pgTable(
 
 // ============================================================================
 // PHASE 6 — RESIDENT ATTENDANCE, MOVEMENT REGISTER & LEAVE MANAGEMENT
-// (STRICTLY RESIDENT-ONLY — NO STAFF ATTENDANCE & HARD-BLOCKED FROM GUARDIANS)
 // ============================================================================
-export const attendanceSessionEnum = pgEnum('attendance_session', [
-  'morning',
-  'night_roll_call',
-]);
-
-export const attendanceStatusEnum = pgEnum('attendance_status', [
+export const attendanceSessionValues = ['morning', 'night_roll_call'] as const;
+export const attendanceStatusValues = [
   'present',
   'absent',
   'late',
   'on_approved_leave',
-]);
-
-export const movementStatusEnum = pgEnum('movement_status', [
-  'out',
-  'returned',
-]);
-
-export const leaveTypeEnum = pgEnum('leave_type', [
+] as const;
+export const movementStatusValues = ['out', 'returned'] as const;
+export const leaveTypeValues = [
   'home_visit',
   'medical',
   'academic_official',
   'personal',
   'emergency',
-]);
-
-export const leaveStatusEnum = pgEnum('leave_status', [
+] as const;
+export const leaveStatusValues = [
   'pending',
   'approved',
   'rejected',
   'cancelled',
   'completed',
-]);
+] as const;
 
-export const residentLeaveRequests = pgTable(
+export const residentLeaveRequests = mysqlTable(
   'resident_leave_requests',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    residentProfileId: uuid('resident_profile_id')
-      .notNull()
-      .references(() => residentProfiles.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    residentProfileId: char('resident_profile_id', { length: 36 }).notNull(),
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    leaveCode: text('leave_code').notNull(),
-    leaveType: leaveTypeEnum('leave_type').notNull().default('home_visit'),
-    startDate: text('start_date').notNull(),
-    endDate: text('end_date').notNull(),
-    destination: text('destination').notNull(),
+    leaveCode: varchar('leave_code', { length: 64 }).notNull(),
+    leaveType: mysqlEnum('leave_type', leaveTypeValues).notNull().default('home_visit'),
+    startDate: varchar('start_date', { length: 32 }).notNull(),
+    endDate: varchar('end_date', { length: 32 }).notNull(),
+    destination: varchar('destination', { length: 191 }).notNull(),
     reason: text('reason').notNull(),
-    status: leaveStatusEnum('status').notNull().default('pending'),
-    reviewedByUserId: uuid('reviewed_by_user_id').references(() => users.id, {
+    status: mysqlEnum('status', leaveStatusValues).notNull().default('pending'),
+    reviewedByUserId: char('reviewed_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    reviewedByEmail: text('reviewed_by_email'),
-    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    reviewedByEmail: varchar('reviewed_by_email', { length: 191 }),
+    reviewedAt: datetime('reviewed_at', { mode: 'date', fsp: 3 }),
     reviewNotes: text('review_notes'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
+    foreignKey({
+      name: 'res_leave_profile_id_fk',
+      columns: [table.residentProfileId],
+      foreignColumns: [residentProfiles.id],
+    }).onDelete('restrict'),
     uniqueIndex('res_leave_org_code_uq').on(table.organizationId, table.leaveCode),
-    index('res_leave_org_branch_status_idx').on(table.organizationId, table.branchId, table.status),
+    index('res_leave_org_branch_status_idx').on(
+      table.organizationId,
+      table.branchId,
+      table.status
+    ),
     index('res_leave_resident_idx').on(table.organizationId, table.residentUserId),
   ]
 );
 
-export const attendanceRecords = pgTable(
+export const attendanceRecords = mysqlTable(
   'attendance_records',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    residentProfileId: uuid('resident_profile_id')
-      .notNull()
-      .references(() => residentProfiles.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    residentProfileId: char('resident_profile_id', { length: 36 }).notNull(),
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    attendanceDate: text('attendance_date').notNull(),
-    session: attendanceSessionEnum('session').notNull().default('night_roll_call'),
-    status: attendanceStatusEnum('status').notNull().default('present'),
+    attendanceDate: varchar('attendance_date', { length: 32 }).notNull(),
+    session: mysqlEnum('session', attendanceSessionValues).notNull().default('night_roll_call'),
+    status: mysqlEnum('status', attendanceStatusValues).notNull().default('present'),
     remarks: text('remarks'),
-    recordedByUserId: uuid('recorded_by_user_id').references(() => users.id, {
+    recordedByUserId: char('recorded_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    recordedByEmail: text('recorded_by_email'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    recordedByEmail: varchar('recorded_by_email', { length: 191 }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     uniqueIndex('attendance_org_res_date_sess_uq').on(
@@ -1335,44 +1420,54 @@ export const attendanceRecords = pgTable(
   ]
 );
 
-export const residentMovementLogs = pgTable(
+export const residentMovementLogs = mysqlTable(
   'resident_movement_logs',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    residentProfileId: uuid('resident_profile_id')
-      .notNull()
-      .references(() => residentProfiles.id, { onDelete: 'restrict' }),
-    residentUserId: uuid('resident_user_id')
+    residentProfileId: char('resident_profile_id', { length: 36 }).notNull(),
+    residentUserId: char('resident_user_id', { length: 36 })
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
-    leaveRequestId: uuid('leave_request_id').references(() => residentLeaveRequests.id, {
-      onDelete: 'set null',
-    }),
-    destination: text('destination').notNull(),
+    leaveRequestId: char('leave_request_id', { length: 36 }),
+    destination: varchar('destination', { length: 191 }).notNull(),
     purpose: text('purpose').notNull(),
-    status: movementStatusEnum('status').notNull().default('out'),
-    departedAt: timestamp('departed_at', { withTimezone: true }).defaultNow().notNull(),
-    expectedReturnAt: timestamp('expected_return_at', { withTimezone: true }).notNull(),
-    returnedAt: timestamp('returned_at', { withTimezone: true }),
-    loggedOutByUserId: uuid('logged_out_by_user_id').references(() => users.id, {
+    status: mysqlEnum('status', movementStatusValues).notNull().default('out'),
+    departedAt: datetime('departed_at', { mode: 'date', fsp: 3 })
+      .default(sql`CURRENT_TIMESTAMP(3)`)
+      .notNull(),
+    expectedReturnAt: datetime('expected_return_at', { mode: 'date', fsp: 3 }).notNull(),
+    returnedAt: datetime('returned_at', { mode: 'date', fsp: 3 }),
+    loggedOutByUserId: char('logged_out_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    loggedOutByEmail: text('logged_out_by_email'),
-    loggedInByUserId: uuid('logged_in_by_user_id').references(() => users.id, {
+    loggedOutByEmail: varchar('logged_out_by_email', { length: 191 }),
+    loggedInByUserId: char('logged_in_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    loggedInByEmail: text('logged_in_by_email'),
+    loggedInByEmail: varchar('logged_in_by_email', { length: 191 }),
     notes: text('notes'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
+    foreignKey({
+      name: 'res_move_profile_id_fk',
+      columns: [table.residentProfileId],
+      foreignColumns: [residentProfiles.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'res_move_leave_req_id_fk',
+      columns: [table.leaveRequestId],
+      foreignColumns: [residentLeaveRequests.id],
+    }).onDelete('set null'),
     index('movement_org_branch_status_idx').on(
       table.organizationId,
       table.branchId,
@@ -1384,21 +1479,14 @@ export const residentMovementLogs = pgTable(
 
 // ============================================================================
 // PHASE 7 — HOSTEL NOTICES & STAFF FACILITY MAINTENANCE WORK ORDERS
-// (NO RESIDENT GRIEVANCE TICKETS — STRICTLY STAFF FACILITY MAINTENANCE & NOTICES)
 // ============================================================================
-export const noticeAudienceEnum = pgEnum('notice_audience', [
+export const noticeAudienceValues = [
   'all_branch_members',
   'residents_only',
   'staff_only',
-]);
-
-export const noticePriorityEnum = pgEnum('notice_priority', [
-  'normal',
-  'important',
-  'urgent',
-]);
-
-export const maintenanceCategoryEnum = pgEnum('maintenance_category', [
+] as const;
+export const noticePriorityValues = ['normal', 'important', 'urgent'] as const;
+export const maintenanceCategoryValues = [
   'electrical',
   'plumbing',
   'furniture',
@@ -1407,43 +1495,35 @@ export const maintenanceCategoryEnum = pgEnum('maintenance_category', [
   'sanitation',
   'security_lock',
   'other',
-]);
+] as const;
+export const maintenanceSeverityValues = ['low', 'medium', 'high', 'critical'] as const;
+export const maintenanceStatusValues = ['open', 'in_progress', 'resolved', 'cancelled'] as const;
 
-export const maintenanceSeverityEnum = pgEnum('maintenance_severity', [
-  'low',
-  'medium',
-  'high',
-  'critical',
-]);
-
-export const maintenanceStatusEnum = pgEnum('maintenance_status', [
-  'open',
-  'in_progress',
-  'resolved',
-  'cancelled',
-]);
-
-export const hostelNotices = pgTable(
+export const hostelNotices = mysqlTable(
   'hostel_notices',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id').references(() => branches.id, { onDelete: 'set null' }),
-    title: text('title').notNull(),
-    content: text('content').notNull(),
-    audience: noticeAudienceEnum('audience').notNull().default('all_branch_members'),
-    priority: noticePriorityEnum('priority').notNull().default('normal'),
-    isPinned: boolean('is_pinned').notNull().default(false),
-    expiresOn: text('expires_on'),
-    isArchived: boolean('is_archived').notNull().default(false),
-    publishedByUserId: uuid('published_by_user_id').references(() => users.id, {
+    branchId: char('branch_id', { length: 36 }).references(() => branches.id, {
       onDelete: 'set null',
     }),
-    publishedByEmail: text('published_by_email'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    title: varchar('title', { length: 255 }).notNull(),
+    content: text('content').notNull(),
+    audience: mysqlEnum('audience', noticeAudienceValues).notNull().default('all_branch_members'),
+    priority: mysqlEnum('priority', noticePriorityValues).notNull().default('normal'),
+    isPinned: boolean('is_pinned').notNull().default(false),
+    expiresOn: varchar('expires_on', { length: 32 }),
+    isArchived: boolean('is_archived').notNull().default(false),
+    publishedByUserId: char('published_by_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    publishedByEmail: varchar('published_by_email', { length: 191 }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
     index('notices_org_branch_idx').on(table.organizationId, table.branchId, table.createdAt),
@@ -1451,50 +1531,307 @@ export const hostelNotices = pgTable(
   ]
 );
 
-export const facilityMaintenanceLogs = pgTable(
+export const facilityMaintenanceLogs = mysqlTable(
   'facility_maintenance_logs',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    organizationId: uuid('organization_id')
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
-    branchId: uuid('branch_id')
+    branchId: char('branch_id', { length: 36 })
       .notNull()
       .references(() => branches.id, { onDelete: 'restrict' }),
-    buildingId: uuid('building_id').references(() => buildings.id, { onDelete: 'set null' }),
-    roomId: uuid('room_id').references(() => rooms.id, { onDelete: 'set null' }),
-    bedId: uuid('bed_id').references(() => beds.id, { onDelete: 'set null' }),
-    assetItemId: uuid('asset_item_id').references(() => propertyInventoryItems.id, {
+    buildingId: char('building_id', { length: 36 }).references(() => buildings.id, {
       onDelete: 'set null',
     }),
-    workOrderCode: text('work_order_code').notNull(),
-    category: maintenanceCategoryEnum('category').notNull().default('other'),
-    severity: maintenanceSeverityEnum('severity').notNull().default('medium'),
-    title: text('title').notNull(),
+    roomId: char('room_id', { length: 36 }).references(() => rooms.id, { onDelete: 'set null' }),
+    bedId: char('bed_id', { length: 36 }).references(() => beds.id, { onDelete: 'set null' }),
+    assetItemId: char('asset_item_id', { length: 36 }),
+    workOrderCode: varchar('work_order_code', { length: 64 }).notNull(),
+    category: mysqlEnum('category', maintenanceCategoryValues).notNull().default('other'),
+    severity: mysqlEnum('severity', maintenanceSeverityValues).notNull().default('medium'),
+    title: varchar('title', { length: 255 }).notNull(),
     description: text('description').notNull(),
-    status: maintenanceStatusEnum('status').notNull().default('open'),
-    estimatedCost: numeric('estimated_cost', { precision: 12, scale: 2 })
+    status: mysqlEnum('status', maintenanceStatusValues).notNull().default('open'),
+    estimatedCost: decimal('estimated_cost', { precision: 12, scale: 2 })
       .notNull()
       .default('0.00'),
-    actualCost: numeric('actual_cost', { precision: 12, scale: 2 }),
-    currency: text('currency').notNull().default('NPR'),
-    assignedToName: text('assigned_to_name'),
-    reportedByUserId: uuid('reported_by_user_id').references(() => users.id, {
+    actualCost: decimal('actual_cost', { precision: 12, scale: 2 }),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    assignedToName: varchar('assigned_to_name', { length: 128 }),
+    reportedByUserId: char('reported_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    reportedByEmail: text('reported_by_email'),
-    resolvedByUserId: uuid('resolved_by_user_id').references(() => users.id, {
+    reportedByEmail: varchar('reported_by_email', { length: 191 }),
+    resolvedByUserId: char('resolved_by_user_id', { length: 36 }).references(() => users.id, {
       onDelete: 'set null',
     }),
-    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    resolvedAt: datetime('resolved_at', { mode: 'date', fsp: 3 }),
     resolutionNotes: text('resolution_notes'),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
   },
   (table) => [
+    foreignKey({
+      name: 'fac_maint_asset_item_id_fk',
+      columns: [table.assetItemId],
+      foreignColumns: [propertyInventoryItems.id],
+    }).onDelete('set null'),
     uniqueIndex('maint_org_code_uq').on(table.organizationId, table.workOrderCode),
     index('maint_org_branch_status_idx').on(table.organizationId, table.branchId, table.status),
   ]
 );
 
+// ============================================================================
+// PHASE 11: UNIFIED WEB + MOBILE SERVICES (BANK PROOFS, FACILITIES, LAUNDRY, SOS)
+// ============================================================================
+export const paymentProofStatusValues = [
+  'pending_verification',
+  'approved',
+  'rejected',
+] as const;
+export const facilitySlotStatusValues = ['active', 'inactive'] as const;
+export const facilityReservationStatusValues = ['reserved', 'cancelled'] as const;
+export const laundryOrderStatusValues = [
+  'requested',
+  'picked_up',
+  'washing',
+  'ready',
+  'delivered',
+  'cancelled',
+] as const;
+export const sosCategoryValues = ['medical', 'fire', 'security_threat', 'other'] as const;
+export const sosStatusValues = ['open', 'acknowledged', 'resolved'] as const;
 
+export const paymentProofSubmissions = mysqlTable(
+  'payment_proof_submissions',
+  {
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'restrict' }),
+    branchId: char('branch_id', { length: 36 })
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    invoiceId: char('invoice_id', { length: 36 })
+      .notNull()
+      .references(() => invoices.id, { onDelete: 'restrict' }),
+    residentUserId: char('resident_user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    submittedByUserId: char('submitted_by_user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    payerLabel: varchar('payer_label', { length: 128 }).notNull(),
+    referenceId: varchar('reference_id', { length: 128 }).notNull(),
+    amount: decimal('amount', { precision: 12, scale: 2 }).notNull(),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    secureFileId: char('secure_file_id', { length: 36 }).references(() => secureFiles.id, {
+      onDelete: 'set null',
+    }),
+    status: mysqlEnum('status', paymentProofStatusValues)
+      .notNull()
+      .default('pending_verification'),
+    rejectionReason: text('rejection_reason'),
+    reviewedByUserId: char('reviewed_by_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    reviewedAt: datetime('reviewed_at', { mode: 'date', fsp: 3 }),
+    paymentId: char('payment_id', { length: 36 }).references(() => payments.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
+  },
+  (table) => [
+    index('pay_proofs_org_branch_status_idx').on(
+      table.organizationId,
+      table.branchId,
+      table.status
+    ),
+    index('pay_proofs_invoice_idx').on(table.invoiceId),
+    index('pay_proofs_resident_idx').on(table.organizationId, table.residentUserId),
+  ]
+);
+
+export const facilitySlots = mysqlTable(
+  'facility_slots',
+  {
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'restrict' }),
+    branchId: char('branch_id', { length: 36 })
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    facilityName: varchar('facility_name', { length: 128 }).notNull(),
+    slotDate: varchar('slot_date', { length: 32 }).notNull(),
+    timeRange: varchar('time_range', { length: 64 }).notNull(),
+    capacity: int('capacity').notNull().default(1),
+    cancellableUntilIso: varchar('cancellable_until_iso', { length: 64 }),
+    status: mysqlEnum('status', facilitySlotStatusValues).notNull().default('active'),
+    createdByUserId: char('created_by_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
+  },
+  (table) => [
+    index('fac_slots_org_branch_date_idx').on(
+      table.organizationId,
+      table.branchId,
+      table.slotDate
+    ),
+  ]
+);
+
+export const facilityReservations = mysqlTable(
+  'facility_reservations',
+  {
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'restrict' }),
+    branchId: char('branch_id', { length: 36 })
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    slotId: char('slot_id', { length: 36 })
+      .notNull()
+      .references(() => facilitySlots.id, { onDelete: 'restrict' }),
+    residentUserId: char('resident_user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    status: mysqlEnum('status', facilityReservationStatusValues).notNull().default('reserved'),
+    reservedAt: datetime('reserved_at', { mode: 'date', fsp: 3 })
+      .default(sql`CURRENT_TIMESTAMP(3)`)
+      .notNull(),
+    cancelledAt: datetime('cancelled_at', { mode: 'date', fsp: 3 }),
+    activeUserSlotLock: varchar('active_user_slot_lock', { length: 128 }).unique(),
+  },
+  (table) => [
+    index('fac_res_slot_status_idx').on(table.slotId, table.status),
+    index('fac_res_user_idx').on(table.organizationId, table.residentUserId),
+  ]
+);
+
+export const laundryVendors = mysqlTable(
+  'laundry_vendors',
+  {
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'restrict' }),
+    branchId: char('branch_id', { length: 36 })
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    name: varchar('name', { length: 128 }).notNull(),
+    location: varchar('location', { length: 191 }).notNull(),
+    turnaroundLabel: varchar('turnaround_label', { length: 64 }).notNull().default('24 Hours'),
+    rating: decimal('rating', { precision: 3, scale: 1 }).notNull().default('4.5'),
+    perKgRate: decimal('per_kg_rate', { precision: 12, scale: 2 }).notNull(),
+    heavyItemRate: decimal('heavy_item_rate', { precision: 12, scale: 2 }).notNull(),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
+  },
+  (table) => [
+    index('laundry_vendors_org_branch_idx').on(table.organizationId, table.branchId, table.isActive),
+  ]
+);
+
+export const laundryOrders = mysqlTable(
+  'laundry_orders',
+  {
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'restrict' }),
+    branchId: char('branch_id', { length: 36 })
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    vendorId: char('vendor_id', { length: 36 })
+      .notNull()
+      .references(() => laundryVendors.id, { onDelete: 'restrict' }),
+    residentUserId: char('resident_user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    orderedByUserId: char('ordered_by_user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    orderCode: varchar('order_code', { length: 64 }).notNull(),
+    washKg: int('wash_kg').notNull().default(0),
+    jacketCount: int('jacket_count').notNull().default(0),
+    totalAmount: decimal('total_amount', { precision: 12, scale: 2 }).notNull(),
+    currency: varchar('currency', { length: 16 }).notNull().default('NPR'),
+    payerIdentity: varchar('payer_identity', { length: 64 }).notNull(),
+    pickupHandover: varchar('pickup_handover', { length: 128 }).notNull(),
+    status: mysqlEnum('status', laundryOrderStatusValues).notNull().default('requested'),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
+  },
+  (table) => [
+    uniqueIndex('laundry_orders_org_code_uq').on(table.organizationId, table.orderCode),
+    index('laundry_orders_org_branch_idx').on(
+      table.organizationId,
+      table.branchId,
+      table.status
+    ),
+    index('laundry_orders_resident_idx').on(table.organizationId, table.residentUserId),
+  ]
+);
+
+export const sosAlerts = mysqlTable(
+  'sos_alerts',
+  {
+    id: char('id', { length: 36 })
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    organizationId: char('organization_id', { length: 36 })
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'restrict' }),
+    branchId: char('branch_id', { length: 36 })
+      .notNull()
+      .references(() => branches.id, { onDelete: 'restrict' }),
+    triggeredByUserId: char('triggered_by_user_id', { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: 'restrict' }),
+    residentUserId: char('resident_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    category: mysqlEnum('category', sosCategoryValues).notNull(),
+    notes: text('notes'),
+    status: mysqlEnum('status', sosStatusValues).notNull().default('open'),
+    acknowledgedByUserId: char('acknowledged_by_user_id', { length: 36 }).references(
+      () => users.id,
+      { onDelete: 'set null' }
+    ),
+    acknowledgedAt: datetime('acknowledged_at', { mode: 'date', fsp: 3 }),
+    resolvedByUserId: char('resolved_by_user_id', { length: 36 }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    resolvedAt: datetime('resolved_at', { mode: 'date', fsp: 3 }),
+    createdAt: utcCreatedAt(),
+    updatedAt: utcUpdatedAt(),
+  },
+  (table) => [
+    index('sos_alerts_org_branch_status_idx').on(
+      table.organizationId,
+      table.branchId,
+      table.status
+    ),
+    index('sos_alerts_user_idx').on(table.organizationId, table.triggeredByUserId),
+  ]
+);

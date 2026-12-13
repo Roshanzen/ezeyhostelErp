@@ -20,11 +20,13 @@ import {
 import {
   apiRequest,
   ApiError,
+  downloadSecureFile,
   type BranchRecord,
   type ExpenseRecord,
   type FinanceSummaryResponse,
   type InvoiceRecord,
   type OrganizationRecord,
+  type PaymentProofRecord,
   type PaymentReceiptRecord,
   type ResidentProfileRecord,
   type SecureFileRecord,
@@ -38,6 +40,7 @@ interface FinanceSectionProps {
   files: SecureFileRecord[];
   invoices: InvoiceRecord[];
   payments: PaymentReceiptRecord[];
+  paymentProofs: PaymentProofRecord[];
   expenses: ExpenseRecord[];
   financeSummary: FinanceSummaryResponse | null;
   effectiveRole: EffectiveRole | null;
@@ -45,7 +48,7 @@ interface FinanceSectionProps {
   onRefresh: () => Promise<void>;
 }
 
-type FinanceTab = 'invoices' | 'payments' | 'expenses' | 'reports';
+type FinanceTab = 'invoices' | 'payments' | 'proofs' | 'expenses' | 'reports';
 
 const PAYMENT_METHODS: Array<{
   value: PaymentReceiptRecord['paymentMethod'];
@@ -117,6 +120,7 @@ export function FinanceSection({
   files,
   invoices,
   payments,
+  paymentProofs,
   expenses,
   financeSummary,
   effectiveRole,
@@ -207,6 +211,43 @@ export function FinanceSection({
   const canManageExpenses = Boolean(
     effectiveRole && roleHasCapability(effectiveRole, 'expense:manage')
   );
+
+  const pendingProofCount = useMemo(
+    () => paymentProofs.filter((p) => p.status === 'pending_verification').length,
+    [paymentProofs]
+  );
+
+  const handleProofDecision = async (
+    proofId: string,
+    decision: 'approved' | 'rejected'
+  ) => {
+    if (!activeOrg) return;
+    let rejectionReason: string | null = null;
+    if (decision === 'rejected') {
+      const entered = window.prompt('Enter rejection reason for this bank proof:');
+      if (!entered || !entered.trim()) return;
+      rejectionReason = entered.trim();
+    }
+    setSubmitting(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await apiRequest(`/organizations/${activeOrg.id}/payment-proofs/${proofId}/decision`, {
+        method: 'POST',
+        body: { decision, rejectionReason },
+      });
+      setSuccessMsg(
+        decision === 'approved'
+          ? 'Bank proof verified and payment receipt recorded.'
+          : 'Bank proof rejected.'
+      );
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiError ? err.message : 'Unable to review bank proof.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const activeBranches = useMemo(
     () => branches.filter((b) => b.status === 'active'),
@@ -603,6 +644,15 @@ export function FinanceSection({
             }`}
           >
             Receipts ({payments.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('proofs')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+              tab === 'proofs' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Bank Proofs ({pendingProofCount > 0 ? `${pendingProofCount} pending` : paymentProofs.length})
           </button>
           {canReadExpenses && (
             <button
@@ -1064,6 +1114,110 @@ export function FinanceSection({
                           )}
                         </td>
                       )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2.5: BANK TRANSFER PROOF VERIFICATION (MOBILE + PORTAL SUBMISSIONS) */}
+      {tab === 'proofs' && (
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200">
+            <h2 className="text-base font-semibold text-slate-900">
+              Bank Payment Proof Submissions
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Verify resident &amp; guardian bank transfer proofs submitted via Mobile/Portal. Approval atomically records a receipt with FOR UPDATE invoice locking.
+            </p>
+          </div>
+          {paymentProofs.length === 0 ? (
+            <div className="p-12 text-center text-sm text-slate-500">
+              No bank payment proofs submitted yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                    <th className="py-3 px-6">Reference &amp; Invoice</th>
+                    <th className="py-3 px-4">Resident / Payer</th>
+                    <th className="py-3 px-4 text-right">Amount</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-6 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {paymentProofs.map((proof) => (
+                    <tr key={proof.id} className="hover:bg-slate-50/60">
+                      <td className="py-3.5 px-6">
+                        <div className="font-mono font-semibold text-slate-900">{proof.referenceId}</div>
+                        <div className="text-slate-500">
+                          {proof.invoiceNumber} · {proof.branchName}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="font-medium text-slate-900">{proof.residentName}</div>
+                        <div className="text-slate-500">{proof.payerLabel}</div>
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono font-medium text-slate-900 whitespace-nowrap">
+                        {proof.currency} {proof.amount}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                            proof.status === 'approved'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : proof.status === 'rejected'
+                                ? 'bg-rose-50 text-rose-700'
+                                : 'bg-amber-50 text-amber-700'
+                          }`}
+                        >
+                          {proof.status}
+                        </span>
+                        {proof.rejectionReason && (
+                          <div className="text-[11px] text-rose-600 mt-0.5">{proof.rejectionReason}</div>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-6 text-right space-x-3 whitespace-nowrap">
+                        {proof.secureFileId && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void downloadSecureFile(
+                                proof.secureFileId!,
+                                `${proof.referenceId}-proof`
+                              )
+                            }
+                            className="text-xs font-medium text-teal-700 hover:underline cursor-pointer"
+                          >
+                            View Slip
+                          </button>
+                        )}
+                        {canRecordPayments && proof.status === 'pending_verification' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => void handleProofDecision(proof.id, 'approved')}
+                              className="text-xs font-medium text-emerald-700 hover:underline cursor-pointer"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => void handleProofDecision(proof.id, 'rejected')}
+                              className="text-xs font-medium text-rose-700 hover:underline cursor-pointer"
+                            >
+                              Reject
+                            </button>
+                          </>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

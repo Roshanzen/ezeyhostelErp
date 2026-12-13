@@ -7,3 +7,6 @@ coverage/
 .env*
 !.env.example
 private_vault/
+backups/
+*.dump
+*.sql.gz

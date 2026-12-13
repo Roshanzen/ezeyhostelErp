@@ -2,6 +2,7 @@ import express, { type Response } from 'express';
 import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
+import { insertOneAndFetch, isDuplicateKeyError, updateOneAndFetch } from '../db/mysqlHelpers.ts';
 import {
   accommodationCategories,
   bedAllocations,
@@ -66,10 +67,7 @@ function sendValidationError(res: Response, error: z.ZodError) {
 
 function handleHostelError(res: Response, error: unknown, fallback: string) {
   console.error(fallback, error);
-  const pgCode =
-    (error as { code?: string; cause?: { code?: string } })?.code ||
-    (error as { cause?: { code?: string } })?.cause?.code;
-  if (pgCode === '23505') {
+  if (isDuplicateKeyError(error)) {
     return res.status(409).json({
       error: {
         code: 'DUPLICATE_CONFLICT',
@@ -185,22 +183,19 @@ hostelRouter.post(
         }
       }
 
-      const [created] = await db
-        .insert(accommodationCategories)
-        .values({
-          organizationId: orgId,
-          branchId: parsed.data.branchId ?? null,
-          name: parsed.data.name,
-          code: parsed.data.code,
-          defaultCapacity: parsed.data.defaultCapacity,
-          monthlyRent: parsed.data.monthlyRent,
-          securityDeposit: parsed.data.securityDeposit,
-          admissionFee: parsed.data.admissionFee,
-          currency: parsed.data.currency,
-          amenities: parsed.data.amenities,
-          createdByUserId: req.auth!.user.id,
-        })
-        .returning();
+      const created = await insertOneAndFetch(db, accommodationCategories, {
+        organizationId: orgId,
+        branchId: parsed.data.branchId ?? null,
+        name: parsed.data.name,
+        code: parsed.data.code,
+        defaultCapacity: parsed.data.defaultCapacity,
+        monthlyRent: parsed.data.monthlyRent,
+        securityDeposit: parsed.data.securityDeposit,
+        admissionFee: parsed.data.admissionFee,
+        currency: parsed.data.currency,
+        amenities: parsed.data.amenities,
+        createdByUserId: req.auth!.user.id,
+      });
 
       await recordAuditEvent({
         organizationId: orgId,
@@ -264,11 +259,10 @@ hostelRouter.patch(
       });
       if (!decision) return;
 
-      const [updated] = await db
-        .update(accommodationCategories)
-        .set({ ...parsed.data, updatedAt: new Date() })
-        .where(eq(accommodationCategories.id, categoryId))
-        .returning();
+      const updated = (await updateOneAndFetch(db, accommodationCategories, categoryId, {
+        ...parsed.data,
+        updatedAt: new Date(),
+      }))!;
 
       await recordAuditEvent({
         organizationId: existing.organizationId,
@@ -467,19 +461,16 @@ hostelRouter.post(
       }
 
       const created = await db.transaction(async (tx) => {
-        const [building] = await tx
-          .insert(buildings)
-          .values({
-            organizationId: orgId,
-            branchId: parsed.data.branchId,
-            name: parsed.data.name,
-            code: parsed.data.code,
-            genderPolicy: parsed.data.genderPolicy,
-            totalFloors: parsed.data.totalFloors,
-            addressNotes: parsed.data.addressNotes || null,
-            createdByUserId: req.auth!.user.id,
-          })
-          .returning();
+        const building = await insertOneAndFetch(tx, buildings, {
+          organizationId: orgId,
+          branchId: parsed.data.branchId,
+          name: parsed.data.name,
+          code: parsed.data.code,
+          genderPolicy: parsed.data.genderPolicy,
+          totalFloors: parsed.data.totalFloors,
+          addressNotes: parsed.data.addressNotes || null,
+          createdByUserId: req.auth!.user.id,
+        });
 
         if (parsed.data.autoCreateFloors) {
           const floorSeeds = Array.from({ length: parsed.data.totalFloors }, (_, idx) => ({
@@ -553,11 +544,10 @@ hostelRouter.patch(
       });
       if (!decision) return;
 
-      const [updated] = await db
-        .update(buildings)
-        .set({ ...parsed.data, updatedAt: new Date() })
-        .where(eq(buildings.id, buildingId))
-        .returning();
+      const updated = (await updateOneAndFetch(db, buildings, buildingId, {
+        ...parsed.data,
+        updatedAt: new Date(),
+      }))!;
 
       await recordAuditEvent({
         organizationId: existing.organizationId,
@@ -615,16 +605,13 @@ hostelRouter.post(
       });
       if (!decision) return;
 
-      const [created] = await db
-        .insert(floors)
-        .values({
-          organizationId: building.organizationId,
-          branchId: building.branchId,
-          buildingId: building.id,
-          floorNumber: parsed.data.floorNumber,
-          label: parsed.data.label,
-        })
-        .returning();
+      const created = await insertOneAndFetch(db, floors, {
+        organizationId: building.organizationId,
+        branchId: building.branchId,
+        buildingId: building.id,
+        floorNumber: parsed.data.floorNumber,
+        label: parsed.data.label,
+      });
 
       await recordAuditEvent({
         organizationId: building.organizationId,
@@ -886,21 +873,18 @@ hostelRouter.post(
       }
 
       const created = await db.transaction(async (tx) => {
-        const [room] = await tx
-          .insert(rooms)
-          .values({
-            organizationId: orgId,
-            branchId: parsed.data.branchId,
-            buildingId: parsed.data.buildingId,
-            floorId: parsed.data.floorId,
-            categoryId: parsed.data.categoryId,
-            roomNumber: parsed.data.roomNumber,
-            capacity: parsed.data.capacity,
-            monthlyRentOverride: parsed.data.monthlyRentOverride ?? null,
-            notes: parsed.data.notes || null,
-            createdByUserId: req.auth!.user.id,
-          })
-          .returning();
+        const room = await insertOneAndFetch(tx, rooms, {
+          organizationId: orgId,
+          branchId: parsed.data.branchId,
+          buildingId: parsed.data.buildingId,
+          floorId: parsed.data.floorId,
+          categoryId: parsed.data.categoryId,
+          roomNumber: parsed.data.roomNumber,
+          capacity: parsed.data.capacity,
+          monthlyRentOverride: parsed.data.monthlyRentOverride ?? null,
+          notes: parsed.data.notes || null,
+          createdByUserId: req.auth!.user.id,
+        });
 
         if (parsed.data.autoGenerateBeds) {
           const bedValues = Array.from({ length: parsed.data.capacity }, (_, idx) => ({
@@ -984,11 +968,10 @@ hostelRouter.patch('/rooms/:roomId', writeLimiter, async (req: AuthenticatedRequ
       }
     }
 
-    const [updated] = await db
-      .update(rooms)
-      .set({ ...parsed.data, updatedAt: new Date() })
-      .where(eq(rooms.id, roomId))
-      .returning();
+    const updated = (await updateOneAndFetch(db, rooms, roomId, {
+      ...parsed.data,
+      updatedAt: new Date(),
+    }))!;
 
     await recordAuditEvent({
       organizationId: existing.organizationId,
@@ -1069,17 +1052,14 @@ hostelRouter.post(
           });
         }
 
-        const [bed] = await tx
-          .insert(beds)
-          .values({
-            organizationId: lockedRoom.organizationId,
-            branchId: lockedRoom.branchId,
-            roomId: lockedRoom.id,
-            bedCode: parsed.data.bedCode,
-            monthlyRentOverride: parsed.data.monthlyRentOverride ?? null,
-            notes: parsed.data.notes || null,
-          })
-          .returning();
+        const bed = await insertOneAndFetch(tx, beds, {
+          organizationId: lockedRoom.organizationId,
+          branchId: lockedRoom.branchId,
+          roomId: lockedRoom.id,
+          bedCode: parsed.data.bedCode,
+          monthlyRentOverride: parsed.data.monthlyRentOverride ?? null,
+          notes: parsed.data.notes || null,
+        });
         return bed;
       });
 
@@ -1146,11 +1126,10 @@ hostelRouter.patch('/beds/:bedId', writeLimiter, async (req: AuthenticatedReques
       });
     }
 
-    const [updated] = await db
-      .update(beds)
-      .set({ ...parsed.data, updatedAt: new Date() })
-      .where(eq(beds.id, bedId))
-      .returning();
+    const updated = (await updateOneAndFetch(db, beds, bedId, {
+      ...parsed.data,
+      updatedAt: new Date(),
+    }))!;
 
     await recordAuditEvent({
       organizationId: existing.organizationId,
@@ -1303,22 +1282,19 @@ hostelRouter.post(
         );
 
         const now = new Date();
-        const [createdAlloc] = await tx
-          .insert(bedAllocations)
-          .values({
-            organizationId: lockedBed.organizationId,
-            branchId: lockedBed.branchId,
-            bedId: lockedBed.id,
-            roomId: lockedBed.roomId,
-            residentUserId: parsed.data.residentUserId,
-            allocatedByUserId: req.auth!.user.id,
-            status: 'active',
-            activeBedLock: lockedBed.id,
-            activeResidentLock: `${lockedBed.organizationId}:${parsed.data.residentUserId}`,
-            effectiveMonthlyRent,
-            startedAt: now,
-          })
-          .returning();
+        const createdAlloc = await insertOneAndFetch(tx, bedAllocations, {
+          organizationId: lockedBed.organizationId,
+          branchId: lockedBed.branchId,
+          bedId: lockedBed.id,
+          roomId: lockedBed.roomId,
+          residentUserId: parsed.data.residentUserId,
+          allocatedByUserId: req.auth!.user.id,
+          status: 'active',
+          activeBedLock: lockedBed.id,
+          activeResidentLock: `${lockedBed.organizationId}:${parsed.data.residentUserId}`,
+          effectiveMonthlyRent,
+          startedAt: now,
+        });
 
         await tx
           .update(beds)
@@ -1420,16 +1396,12 @@ hostelRouter.post(
           })
           .where(and(eq(bedAllocations.bedId, bedId), eq(bedAllocations.status, 'active')));
 
-        const [updatedBed] = await tx
-          .update(beds)
-          .set({
-            status: parsed.data.nextStatus,
-            currentOccupantUserId: null,
-            occupiedAt: null,
-            updatedAt: now,
-          })
-          .where(eq(beds.id, bedId))
-          .returning();
+        const updatedBed = (await updateOneAndFetch(tx, beds, bedId, {
+          status: parsed.data.nextStatus,
+          currentOccupantUserId: null,
+          occupiedAt: null,
+          updatedAt: now,
+        }))!;
 
         return updatedBed;
       });
@@ -1718,23 +1690,20 @@ hostelRouter.post(
         }
       }
 
-      const [created] = await db
-        .insert(propertyInventoryItems)
-        .values({
-          organizationId: orgId,
-          branchId: parsed.data.branchId,
-          buildingId: parsed.data.buildingId || null,
-          roomId: parsed.data.roomId || null,
-          assetTag: parsed.data.assetTag,
-          name: parsed.data.name,
-          category: parsed.data.category,
-          quantity: parsed.data.quantity,
-          unitCost: parsed.data.unitCost,
-          condition: parsed.data.condition,
-          notes: parsed.data.notes || null,
-          updatedByUserId: req.auth!.user.id,
-        })
-        .returning();
+      const created = await insertOneAndFetch(db, propertyInventoryItems, {
+        organizationId: orgId,
+        branchId: parsed.data.branchId,
+        buildingId: parsed.data.buildingId || null,
+        roomId: parsed.data.roomId || null,
+        assetTag: parsed.data.assetTag,
+        name: parsed.data.name,
+        category: parsed.data.category,
+        quantity: parsed.data.quantity,
+        unitCost: parsed.data.unitCost,
+        condition: parsed.data.condition,
+        notes: parsed.data.notes || null,
+        updatedByUserId: req.auth!.user.id,
+      });
 
       await recordAuditEvent({
         organizationId: orgId,
@@ -1792,15 +1761,11 @@ hostelRouter.patch(
       });
       if (!decision) return;
 
-      const [updated] = await db
-        .update(propertyInventoryItems)
-        .set({
-          ...parsed.data,
-          updatedByUserId: req.auth!.user.id,
-          updatedAt: new Date(),
-        })
-        .where(eq(propertyInventoryItems.id, itemId))
-        .returning();
+      const updated = (await updateOneAndFetch(db, propertyInventoryItems, itemId, {
+        ...parsed.data,
+        updatedByUserId: req.auth!.user.id,
+        updatedAt: new Date(),
+      }))!;
 
       await recordAuditEvent({
         organizationId: existing.organizationId,

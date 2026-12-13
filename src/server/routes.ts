@@ -1,9 +1,15 @@
 import crypto from 'node:crypto';
 import express, { type Response } from 'express';
 import multer from 'multer';
-import { and, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
+import {
+  getAffectedRows,
+  insertOneAndFetch,
+  isDuplicateKeyError,
+  updateOneAndFetch,
+} from '../db/mysqlHelpers.ts';
 import {
   auditLogs,
   branches,
@@ -47,6 +53,7 @@ import kitchenRouter from './kitchenRoutes.ts';
 import attendanceRouter from './attendanceRoutes.ts';
 import operationsRouter from './operationsRoutes.ts';
 import { residentPortalRouter } from './residentPortalRoutes.ts';
+import mobileOpsRouter from './mobileOpsRoutes.ts';
 import { validateMembershipMutation } from './governanceRules.ts';
 
 const router = express.Router();
@@ -102,11 +109,7 @@ function sendValidationError(res: Response, error: z.ZodError) {
 
 function handleServerError(res: Response, error: unknown, fallbackMessage: string) {
   console.error(fallbackMessage, error);
-  const pgCode =
-    (error as { code?: string; cause?: { code?: string } })?.code ||
-    (error as { cause?: { code?: string } })?.cause?.code;
-
-  if (pgCode === '23505') {
+  if (isDuplicateKeyError(error)) {
     return res.status(409).json({
       error: {
         code: 'DUPLICATE_CONFLICT',
@@ -126,16 +129,28 @@ function handleServerError(res: Response, error: unknown, fallbackMessage: strin
 // ============================================================================
 // PUBLIC HEALTH ENDPOINT
 // ============================================================================
-router.get('/health', (_req, res) => {
-  res.json({
-    data: {
-      status: 'operational',
-      service: 'ezeyhostel-erp-api',
-      version: 'v1',
-      phase: 'Phase 10 — Property Edit Controls, Printable Statements & Full API Parity',
-      timestamp: new Date().toISOString(),
-    },
-  });
+router.get('/health', async (_req, res) => {
+  try {
+    await db.execute(sql`SELECT 1`);
+    return res.json({
+      data: {
+        status: 'operational',
+        database: 'connected',
+        service: 'ezeyhostel-erp-api',
+        version: 'v1',
+        phase: 'Phase 11 — Unified Web & Mobile Shared PostgreSQL Integration',
+        timestamp: new Date().toISOString(),
+      },
+    });
+  } catch (error) {
+    console.error('Database health check failed:', error);
+    return res.status(503).json({
+      error: {
+        code: 'DATABASE_UNAVAILABLE',
+        message: 'Database connectivity check failed.',
+      },
+    });
+  }
 });
 
 // All routes below require Firebase Auth + active account + valid non-revoked session
@@ -148,6 +163,7 @@ router.use(kitchenRouter);
 router.use(attendanceRouter);
 router.use(operationsRouter);
 router.use(residentPortalRouter);
+router.use(mobileOpsRouter);
 
 // ============================================================================
 // OPENAPI DOCUMENTATION & PERMISSION MATRIX
@@ -207,15 +223,11 @@ router.patch('/auth/profile', writeLimiter, async (req: AuthenticatedRequest, re
 
   const auth = req.auth!;
   try {
-    const [updated] = await db
-      .update(users)
-      .set({
-        ...(parsed.data.fullName !== undefined ? { fullName: parsed.data.fullName } : {}),
-        ...(parsed.data.phone !== undefined ? { phone: parsed.data.phone } : {}),
-        updatedAt: new Date(),
-      })
-      .where(eq(users.id, auth.user.id))
-      .returning();
+    const updated = await updateOneAndFetch(db, users, auth.user.id, {
+      ...(parsed.data.fullName !== undefined ? { fullName: parsed.data.fullName } : {}),
+      ...(parsed.data.phone !== undefined ? { phone: parsed.data.phone } : {}),
+      updatedAt: new Date(),
+    });
 
     await recordAuditEvent({
       actorUserId: auth.user.id,
@@ -288,9 +300,9 @@ router.get('/organizations', async (req: AuthenticatedRequest, res) => {
     if (search) {
       conditions.push(
         or(
-          ilike(organizations.name, `%${search}%`),
-          ilike(organizations.slug, `%${search}%`),
-          ilike(organizations.legalName, `%${search}%`)
+          like(organizations.name, `%${search}%`),
+          like(organizations.slug, `%${search}%`),
+          like(organizations.legalName, `%${search}%`)
         )
       );
     }
@@ -307,7 +319,7 @@ router.get('/organizations', async (req: AuthenticatedRequest, res) => {
     const branchCounts = await db
       .select({
         organizationId: branches.organizationId,
-        count: sql<number>`count(*)::int`,
+        count: sql<number>`CAST(COUNT(*) AS UNSIGNED)`,
       })
       .from(branches)
       .groupBy(branches.organizationId);
@@ -315,14 +327,14 @@ router.get('/organizations', async (req: AuthenticatedRequest, res) => {
     const memberCounts = await db
       .select({
         organizationId: organizationMemberships.organizationId,
-        count: sql<number>`count(*)::int`,
+        count: sql<number>`CAST(COUNT(*) AS UNSIGNED)`,
       })
       .from(organizationMemberships)
       .where(eq(organizationMemberships.status, 'active'))
       .groupBy(organizationMemberships.organizationId);
 
-    const branchMap = new Map(branchCounts.map((r) => [r.organizationId, r.count]));
-    const memberMap = new Map(memberCounts.map((r) => [r.organizationId, r.count]));
+    const branchMap = new Map(branchCounts.map((r) => [r.organizationId, Number(r.count)]));
+    const memberMap = new Map(memberCounts.map((r) => [r.organizationId, Number(r.count)]));
 
     const enriched = rows.map((org) => {
       const membership = auth.memberships.find((m) => m.organizationId === org.id);
@@ -389,30 +401,24 @@ router.post('/organizations', writeLimiter, async (req: AuthenticatedRequest, re
 
   try {
     const result = await db.transaction(async (tx) => {
-      const [org] = await tx
-        .insert(organizations)
-        .values({
-          name: parsed.data.name,
-          slug: parsed.data.slug,
-          legalName: parsed.data.legalName || null,
-          contactEmail: parsed.data.contactEmail || null,
-          contactPhone: parsed.data.contactPhone || null,
-          timezone: parsed.data.timezone,
-          createdByUserId: auth.user.id,
-        })
-        .returning();
+      const org = await insertOneAndFetch(tx, organizations, {
+        name: parsed.data.name,
+        slug: parsed.data.slug,
+        legalName: parsed.data.legalName || null,
+        contactEmail: parsed.data.contactEmail || null,
+        contactPhone: parsed.data.contactPhone || null,
+        timezone: parsed.data.timezone,
+        createdByUserId: auth.user.id,
+      });
 
       let initialBranch = null;
       if (parsed.data.initialBranchName && parsed.data.initialBranchCode) {
-        const [branch] = await tx
-          .insert(branches)
-          .values({
-            organizationId: org.id,
-            name: parsed.data.initialBranchName,
-            code: parsed.data.initialBranchCode,
-            createdByUserId: auth.user.id,
-          })
-          .returning();
+        const branch = await insertOneAndFetch(tx, branches, {
+          organizationId: org.id,
+          name: parsed.data.initialBranchName,
+          code: parsed.data.initialBranchCode,
+          createdByUserId: auth.user.id,
+        });
         initialBranch = branch;
       }
 
@@ -465,11 +471,11 @@ router.get('/organizations/:orgId', async (req: AuthenticatedRequest, res) => {
 
     const [[branchStat], [memberStat]] = await Promise.all([
       db
-        .select({ count: sql<number>`count(*)::int` })
+        .select({ count: sql<number>`CAST(COUNT(*) AS UNSIGNED)` })
         .from(branches)
         .where(eq(branches.organizationId, orgId)),
       db
-        .select({ count: sql<number>`count(*)::int` })
+        .select({ count: sql<number>`CAST(COUNT(*) AS UNSIGNED)` })
         .from(organizationMemberships)
         .where(
           and(
@@ -482,8 +488,8 @@ router.get('/organizations/:orgId', async (req: AuthenticatedRequest, res) => {
     return res.json({
       data: {
         ...org,
-        branchCount: branchStat?.count ?? 0,
-        activeMemberCount: memberStat?.count ?? 0,
+        branchCount: Number(branchStat?.count ?? 0),
+        activeMemberCount: Number(memberStat?.count ?? 0),
         callerRole: decision.effectiveRole || null,
       },
     });
@@ -526,14 +532,10 @@ router.patch('/organizations/:orgId', writeLimiter, async (req: AuthenticatedReq
   }
 
   try {
-    const [updated] = await db
-      .update(organizations)
-      .set({
-        ...parsed.data,
-        updatedAt: new Date(),
-      })
-      .where(eq(organizations.id, orgId))
-      .returning();
+    const updated = await updateOneAndFetch(db, organizations, orgId, {
+      ...parsed.data,
+      updatedAt: new Date(),
+    });
 
     if (!updated) {
       return res.status(404).json({
@@ -586,9 +588,9 @@ router.get('/organizations/:orgId/branches', async (req: AuthenticatedRequest, r
     if (search) {
       conditions.push(
         or(
-          ilike(branches.name, `%${search}%`),
-          ilike(branches.code, `%${search}%`),
-          ilike(branches.city, `%${search}%`)
+          like(branches.name, `%${search}%`),
+          like(branches.code, `%${search}%`),
+          like(branches.city, `%${search}%`)
         )!
       );
     }
@@ -636,19 +638,16 @@ router.post(
     if (!parsed.success) return sendValidationError(res, parsed.error);
 
     try {
-      const [created] = await db
-        .insert(branches)
-        .values({
-          organizationId: orgId,
-          name: parsed.data.name,
-          code: parsed.data.code,
-          address: parsed.data.address || null,
-          city: parsed.data.city || null,
-          country: parsed.data.country,
-          phone: parsed.data.phone || null,
-          createdByUserId: req.auth!.user.id,
-        })
-        .returning();
+      const created = await insertOneAndFetch(db, branches, {
+        organizationId: orgId,
+        name: parsed.data.name,
+        code: parsed.data.code,
+        address: parsed.data.address || null,
+        city: parsed.data.city || null,
+        country: parsed.data.country,
+        phone: parsed.data.phone || null,
+        createdByUserId: req.auth!.user.id,
+      });
 
       await recordAuditEvent({
         organizationId: orgId,
@@ -708,14 +707,10 @@ router.patch('/branches/:branchId', writeLimiter, async (req: AuthenticatedReque
     });
     if (!decision) return;
 
-    const [updated] = await db
-      .update(branches)
-      .set({
-        ...parsed.data,
-        updatedAt: new Date(),
-      })
-      .where(eq(branches.id, branchId))
-      .returning();
+    const updated = (await updateOneAndFetch(db, branches, branchId, {
+      ...parsed.data,
+      updatedAt: new Date(),
+    }))!;
 
     await recordAuditEvent({
       organizationId: existing.organizationId,
@@ -913,19 +908,16 @@ router.post(
           .limit(1);
 
         if (!targetUser) {
-          [targetUser] = await tx
-            .insert(users)
-            .values({
-              uid: `pending:${crypto.randomUUID()}`,
-              email: parsed.data.email,
-              fullName: parsed.data.fullName,
-              phone: parsed.data.phone || null,
-              isActive: true,
-            })
-            .returning();
+          targetUser = await insertOneAndFetch(tx, users, {
+            uid: `pending:${crypto.randomUUID()}`,
+            email: parsed.data.email,
+            fullName: parsed.data.fullName,
+            phone: parsed.data.phone || null,
+            isActive: true,
+          });
         }
 
-        const [createdMembership] = await tx
+        await tx
           .insert(organizationMemberships)
           .values({
             organizationId: orgId,
@@ -934,8 +926,7 @@ router.post(
             status: 'active',
             grantedByUserId: req.auth!.user.id,
           })
-          .onConflictDoUpdate({
-            target: [organizationMemberships.organizationId, organizationMemberships.userId],
+          .onDuplicateKeyUpdate({
             set: {
               role: parsed.data.role,
               status: 'active',
@@ -943,8 +934,18 @@ router.post(
               grantedByUserId: req.auth!.user.id,
               updatedAt: new Date(),
             },
-          })
-          .returning();
+          });
+
+        const [createdMembership] = await tx
+          .select()
+          .from(organizationMemberships)
+          .where(
+            and(
+              eq(organizationMemberships.organizationId, orgId),
+              eq(organizationMemberships.userId, targetUser.id)
+            )
+          )
+          .limit(1);
 
         await tx
           .delete(membershipBranchScopes)
@@ -1080,15 +1081,11 @@ router.patch(
 
       const now = new Date();
       const updated = await db.transaction(async (tx) => {
-        const [row] = await tx
-          .update(organizationMemberships)
-          .set({
-            role: validation.effectiveRole,
-            status: validation.effectiveStatus,
-            updatedAt: now,
-          })
-          .where(eq(organizationMemberships.id, existing.id))
-          .returning();
+        const row = (await updateOneAndFetch(tx, organizationMemberships, existing.id, {
+          role: validation.effectiveRole,
+          status: validation.effectiveStatus,
+          updatedAt: now,
+        }))!;
 
         if (validation.effectiveRole === 'organization_owner') {
           await tx
@@ -1280,15 +1277,11 @@ router.post(
       }
 
       const now = new Date();
-      const [updated] = await db
-        .update(users)
-        .set({
-          isActive: parsed.data.isActive,
-          ...(parsed.data.isActive ? {} : { tokenRevokedAfter: now }),
-          updatedAt: now,
-        })
-        .where(eq(users.id, targetUserId))
-        .returning();
+      const updated = await updateOneAndFetch(db, users, targetUserId, {
+        isActive: parsed.data.isActive,
+        ...(parsed.data.isActive ? {} : { tokenRevokedAfter: now }),
+        updatedAt: now,
+      });
 
       if (!updated) {
         return res.status(404).json({
@@ -1468,21 +1461,18 @@ router.post(
           ? 'resident_private'
           : parsed.data.visibilityScope;
 
-      const [record] = await db
-        .insert(secureFiles)
-        .values({
-          organizationId: parsed.data.organizationId,
-          branchId: parsed.data.branchId || null,
-          uploadedByUserId: req.auth!.user.id,
-          subjectUserId: decision.effectiveRole === 'resident' ? req.auth!.user.id : null,
-          originalName: safeName,
-          mimeType: file.mimetype,
-          sizeBytes: file.size,
-          storageKey,
-          category: parsed.data.category,
-          visibilityScope: effectiveVisibility,
-        })
-        .returning();
+      const record = await insertOneAndFetch(db, secureFiles, {
+        organizationId: parsed.data.organizationId,
+        branchId: parsed.data.branchId || null,
+        uploadedByUserId: req.auth!.user.id,
+        subjectUserId: decision.effectiveRole === 'resident' ? req.auth!.user.id : null,
+        originalName: safeName,
+        mimeType: file.mimetype,
+        sizeBytes: file.size,
+        storageKey,
+        category: parsed.data.category,
+        visibilityScope: effectiveVisibility,
+      });
 
       await recordAuditEvent({
         organizationId: parsed.data.organizationId,
@@ -1744,21 +1734,17 @@ router.post('/notifications', writeLimiter, async (req: AuthenticatedRequest, re
     // Always include sender so Super Admin / Owner receives confirmation copy
     const uniqueRecipients = Array.from(new Set([...recipientIds, req.auth!.user.id]));
 
-    const inserted = await db
-      .insert(notifications)
-      .values(
-        uniqueRecipients.map((recipientUserId) => ({
-          organizationId: parsed.data.organizationId,
-          branchId: parsed.data.branchId || null,
-          recipientUserId,
-          senderUserId: req.auth!.user.id,
-          category: parsed.data.category,
-          priority: parsed.data.priority,
-          title: parsed.data.title,
-          message: parsed.data.message,
-        }))
-      )
-      .returning();
+    const notificationRows = uniqueRecipients.map((recipientUserId) => ({
+      organizationId: parsed.data.organizationId,
+      branchId: parsed.data.branchId || null,
+      recipientUserId,
+      senderUserId: req.auth!.user.id,
+      category: parsed.data.category,
+      priority: parsed.data.priority,
+      title: parsed.data.title,
+      message: parsed.data.message,
+    }));
+    await db.insert(notifications).values(notificationRows);
 
     await recordAuditEvent({
       organizationId: parsed.data.organizationId,
@@ -1769,7 +1755,7 @@ router.post('/notifications', writeLimiter, async (req: AuthenticatedRequest, re
       action: 'notification.dispatch',
       resourceType: 'notification',
       metadata: {
-        recipientCount: inserted.length,
+        recipientCount: notificationRows.length,
         category: parsed.data.category,
         priority: parsed.data.priority,
       },
@@ -1778,7 +1764,7 @@ router.post('/notifications', writeLimiter, async (req: AuthenticatedRequest, re
 
     return res.status(201).json({
       data: {
-        dispatchedCount: inserted.length,
+        dispatchedCount: notificationRows.length,
         title: parsed.data.title,
       },
     });
@@ -1795,16 +1781,13 @@ router.patch(
     if (!notificationId) return;
 
     try {
-      const [updated] = await db
-        .update(notifications)
-        .set({ readAt: new Date() })
-        .where(
-          and(
-            eq(notifications.id, notificationId),
-            eq(notifications.recipientUserId, req.auth!.user.id)
-          )
-        )
-        .returning();
+      const updated = await updateOneAndFetch(
+        db,
+        notifications,
+        notificationId,
+        { readAt: new Date() },
+        eq(notifications.recipientUserId, req.auth!.user.id)
+      );
 
       if (!updated) {
         return res.status(404).json({
@@ -1835,13 +1818,12 @@ router.post('/notifications/read-all', writeLimiter, async (req: AuthenticatedRe
       conditions.push(eq(notifications.organizationId, orgIdParam));
     }
 
-    const updated = await db
+    const resHeader = await db
       .update(notifications)
       .set({ readAt: new Date() })
-      .where(and(...conditions))
-      .returning({ id: notifications.id });
+      .where(and(...conditions));
 
-    return res.json({ data: { updatedCount: updated.length } });
+    return res.json({ data: { updatedCount: getAffectedRows(resHeader) } });
   } catch (error) {
     return handleServerError(res, error, 'Failed to mark notifications as read.');
   }
@@ -1891,9 +1873,9 @@ router.get('/audit-logs', async (req: AuthenticatedRequest, res) => {
     if (search) {
       conditions.push(
         or(
-          ilike(auditLogs.action, `%${search}%`),
-          ilike(auditLogs.actorEmail, `%${search}%`),
-          ilike(auditLogs.resourceType, `%${search}%`)
+          like(auditLogs.action, `%${search}%`),
+          like(auditLogs.actorEmail, `%${search}%`),
+          like(auditLogs.resourceType, `%${search}%`)
         )!
       );
     }

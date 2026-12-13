@@ -3,6 +3,7 @@ import express, { type Response } from 'express';
 import { and, desc, eq, inArray, isNull, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
+import { insertOneAndFetch, isDuplicateKeyError, updateOneAndFetch } from '../db/mysqlHelpers.ts';
 import {
   attendanceRecords,
   bedAllocations,
@@ -103,11 +104,7 @@ function sendValidationError(res: Response, error: z.ZodError) {
 
 function handleServerError(res: Response, error: unknown, fallbackMessage: string) {
   console.error(fallbackMessage, error);
-  const pgCode =
-    (error as { code?: string; cause?: { code?: string } })?.code ||
-    (error as { cause?: { code?: string } })?.cause?.code;
-
-  if (pgCode === '23505') {
+  if (isDuplicateKeyError(error)) {
     return res.status(409).json({
       error: {
         code: 'DUPLICATE_WORK_ORDER',
@@ -365,21 +362,18 @@ operationsRouter.post(
       }
 
       const created = await db.transaction(async (tx) => {
-        const [notice] = await tx
-          .insert(hostelNotices)
-          .values({
-            organizationId: orgId,
-            branchId: parsed.data.branchId ?? null,
-            title: parsed.data.title,
-            content: parsed.data.content,
-            audience: parsed.data.audience,
-            priority: parsed.data.priority,
-            isPinned: parsed.data.isPinned,
-            expiresOn: parsed.data.expiresOn || null,
-            publishedByUserId: req.auth!.user.id,
-            publishedByEmail: req.auth!.user.email,
-          })
-          .returning();
+        const notice = await insertOneAndFetch(tx, hostelNotices, {
+          organizationId: orgId,
+          branchId: parsed.data.branchId ?? null,
+          title: parsed.data.title,
+          content: parsed.data.content,
+          audience: parsed.data.audience,
+          priority: parsed.data.priority,
+          isPinned: parsed.data.isPinned,
+          expiresOn: parsed.data.expiresOn || null,
+          publishedByUserId: req.auth!.user.id,
+          publishedByEmail: req.auth!.user.email,
+        });
 
         if (parsed.data.dispatchNotification) {
           await notifyNoticeAudience(tx, {
@@ -466,15 +460,11 @@ operationsRouter.patch(
         });
       }
 
-      const [updated] = await db
-        .update(hostelNotices)
-        .set({
-          ...(parsed.data.isPinned !== undefined ? { isPinned: parsed.data.isPinned } : {}),
-          ...(parsed.data.isArchived !== undefined ? { isArchived: parsed.data.isArchived } : {}),
-          updatedAt: new Date(),
-        })
-        .where(eq(hostelNotices.id, existing.id))
-        .returning();
+      const updated = await updateOneAndFetch(db, hostelNotices, existing.id, {
+        ...(parsed.data.isPinned !== undefined ? { isPinned: parsed.data.isPinned } : {}),
+        ...(parsed.data.isArchived !== undefined ? { isArchived: parsed.data.isArchived } : {}),
+        updatedAt: new Date(),
+      });
 
       await recordAuditEvent({
         organizationId: existing.organizationId,
@@ -734,27 +724,24 @@ operationsRouter.post(
         }
 
         const workOrderCode = generateWorkOrderCode();
-        const [inserted] = await tx
-          .insert(facilityMaintenanceLogs)
-          .values({
-            organizationId: orgId,
-            branchId: branch.id,
-            buildingId: parsed.data.buildingId ?? null,
-            roomId: parsed.data.roomId ?? null,
-            bedId: parsed.data.bedId ?? null,
-            assetItemId: parsed.data.assetItemId ?? null,
-            workOrderCode,
-            category: parsed.data.category,
-            severity: parsed.data.severity,
-            title: parsed.data.title,
-            description: parsed.data.description,
-            status: 'open',
-            estimatedCost: centsToMoney(estCents),
-            assignedToName: parsed.data.assignedToName || null,
-            reportedByUserId: req.auth!.user.id,
-            reportedByEmail: req.auth!.user.email,
-          })
-          .returning();
+        const inserted = await insertOneAndFetch(tx, facilityMaintenanceLogs, {
+          organizationId: orgId,
+          branchId: branch.id,
+          buildingId: parsed.data.buildingId ?? null,
+          roomId: parsed.data.roomId ?? null,
+          bedId: parsed.data.bedId ?? null,
+          assetItemId: parsed.data.assetItemId ?? null,
+          workOrderCode,
+          category: parsed.data.category,
+          severity: parsed.data.severity,
+          title: parsed.data.title,
+          description: parsed.data.description,
+          status: 'open',
+          estimatedCost: centsToMoney(estCents),
+          assignedToName: parsed.data.assignedToName || null,
+          reportedByUserId: req.auth!.user.id,
+          reportedByEmail: req.auth!.user.email,
+        });
 
         return inserted;
       });
@@ -871,26 +858,22 @@ operationsRouter.patch(
 
         const now = new Date();
         const isResolving = parsed.data.status === 'resolved';
-        const [updated] = await tx
-          .update(facilityMaintenanceLogs)
-          .set({
-            status: parsed.data.status,
-            ...(parsed.data.assignedToName !== undefined
-              ? { assignedToName: parsed.data.assignedToName || null }
+        const updated = (await updateOneAndFetch(tx, facilityMaintenanceLogs, locked.id, {
+          status: parsed.data.status,
+          ...(parsed.data.assignedToName !== undefined
+            ? { assignedToName: parsed.data.assignedToName || null }
+            : {}),
+          ...(normalizedActualCost !== undefined ? { actualCost: normalizedActualCost } : {}),
+          ...(parsed.data.resolutionNotes !== undefined
+            ? { resolutionNotes: parsed.data.resolutionNotes || null }
+            : {}),
+          ...(isResolving
+            ? { resolvedByUserId: req.auth!.user.id, resolvedAt: now }
+            : parsed.data.status === 'open'
+              ? { resolvedByUserId: null, resolvedAt: null }
               : {}),
-            ...(normalizedActualCost !== undefined ? { actualCost: normalizedActualCost } : {}),
-            ...(parsed.data.resolutionNotes !== undefined
-              ? { resolutionNotes: parsed.data.resolutionNotes || null }
-              : {}),
-            ...(isResolving
-              ? { resolvedByUserId: req.auth!.user.id, resolvedAt: now }
-              : parsed.data.status === 'open'
-                ? { resolvedByUserId: null, resolvedAt: null }
-                : {}),
-            updatedAt: now,
-          })
-          .where(eq(facilityMaintenanceLogs.id, locked.id))
-          .returning();
+          updatedAt: now,
+        }))!;
 
         if (isResolving && parsed.data.restoreBedAvailable && locked.bedId) {
           const [activeAlloc] = await tx

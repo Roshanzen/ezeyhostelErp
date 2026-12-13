@@ -69,6 +69,7 @@ import {
   type MembershipRosterItem,
   type NotificationRecord,
   type OrganizationRecord,
+  type PaymentProofRecord,
   type PaymentReceiptRecord,
   type PermissionMatrixResponse,
   type PropertyInventoryRecord,
@@ -133,6 +134,7 @@ function WorkspaceShell() {
   // Phase 4 Financial Operations state
   const [invoices, setInvoices] = useState<InvoiceRecord[]>([]);
   const [payments, setPayments] = useState<PaymentReceiptRecord[]>([]);
+  const [paymentProofs, setPaymentProofs] = useState<PaymentProofRecord[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [financeSummary, setFinanceSummary] = useState<FinanceSummaryResponse | null>(null);
 
@@ -277,6 +279,7 @@ function WorkspaceShell() {
           guardianPortalRes,
           invoicesRes,
           paymentsRes,
+          paymentProofsRes,
           expensesRes,
           financeSummaryRes,
           mealSchedulesRes,
@@ -350,6 +353,9 @@ function WorkspaceShell() {
           canReadFinance || canReadGuardianBilling
             ? apiRequest<PaymentReceiptRecord[]>(`/organizations/${resolvedOrg.id}/payments`)
             : Promise.resolve({ data: [] as PaymentReceiptRecord[] }),
+          canReadFinance || canReadGuardianBilling
+            ? apiRequest<PaymentProofRecord[]>(`/organizations/${resolvedOrg.id}/payment-proofs`)
+            : Promise.resolve({ data: [] as PaymentProofRecord[] }),
           canReadExpenses
             ? apiRequest<ExpenseRecord[]>(`/organizations/${resolvedOrg.id}/expenses`)
             : Promise.resolve({ data: [] as ExpenseRecord[] }),
@@ -438,6 +444,7 @@ function WorkspaceShell() {
         setGuardianPortal(guardianPortalRes.data);
         setInvoices(invoicesRes.data);
         setPayments(paymentsRes.data);
+        setPaymentProofs(paymentProofsRes.data);
         setExpenses(expensesRes.data);
         setFinanceSummary(financeSummaryRes.data);
         setMealSchedules(mealSchedulesRes.data);
@@ -471,6 +478,7 @@ function WorkspaceShell() {
         setGuardianPortal(null);
         setInvoices([]);
         setPayments([]);
+        setPaymentProofs([]);
         setExpenses([]);
         setFinanceSummary(null);
         setMealSchedules([]);
@@ -1056,6 +1064,7 @@ function WorkspaceShell() {
               files={files}
               invoices={invoices}
               payments={payments}
+              paymentProofs={paymentProofs}
               expenses={expenses}
               financeSummary={financeSummary}
               effectiveRole={effectiveRole}

@@ -3,6 +3,7 @@ import express, { type Response } from 'express';
 import { and, asc, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
+import { insertOneAndFetch, isDuplicateKeyError, updateOneAndFetch } from '../db/mysqlHelpers.ts';
 import {
   bedAllocations,
   branches,
@@ -103,11 +104,7 @@ function sendValidationError(res: Response, error: z.ZodError) {
 
 function handleServerError(res: Response, error: unknown, fallbackMessage: string) {
   console.error(fallbackMessage, error);
-  const pgCode =
-    (error as { code?: string; cause?: { code?: string } })?.code ||
-    (error as { cause?: { code?: string } })?.cause?.code;
-
-  if (pgCode === '23505') {
+  if (isDuplicateKeyError(error)) {
     return res.status(409).json({
       error: {
         code: 'DUPLICATE_KITCHEN_RECORD',
@@ -316,7 +313,7 @@ kitchenRouter.put(
         });
       }
 
-      const [saved] = await db
+      await db
         .insert(mealSchedules)
         .values({
           organizationId: orgId,
@@ -329,8 +326,7 @@ kitchenRouter.put(
           notes: parsed.data.notes || null,
           updatedByUserId: req.auth!.user.id,
         })
-        .onConflictDoUpdate({
-          target: [mealSchedules.branchId, mealSchedules.mealType],
+        .onDuplicateKeyUpdate({
           set: {
             startTime: parsed.data.startTime.trim(),
             endTime: parsed.data.endTime.trim(),
@@ -340,8 +336,17 @@ kitchenRouter.put(
             updatedByUserId: req.auth!.user.id,
             updatedAt: new Date(),
           },
-        })
-        .returning();
+        });
+      const [saved] = await db
+        .select()
+        .from(mealSchedules)
+        .where(
+          and(
+            eq(mealSchedules.branchId, branch.id),
+            eq(mealSchedules.mealType, parsed.data.mealType)
+          )
+        )
+        .limit(1);
 
       await recordAuditEvent({
         organizationId: orgId,
@@ -499,7 +504,7 @@ kitchenRouter.put(
       }
 
       const saved = await db.transaction(async (tx) => {
-        const [menu] = await tx
+        await tx
           .insert(mealMenuPlans)
           .values({
             organizationId: orgId,
@@ -514,8 +519,7 @@ kitchenRouter.put(
             notes: parsed.data.notes || null,
             createdByUserId: req.auth!.user.id,
           })
-          .onConflictDoUpdate({
-            target: [mealMenuPlans.branchId, mealMenuPlans.menuDate, mealMenuPlans.mealType],
+          .onDuplicateKeyUpdate({
             set: {
               title: parsed.data.title,
               description: parsed.data.description || null,
@@ -525,8 +529,18 @@ kitchenRouter.put(
               notes: parsed.data.notes || null,
               updatedAt: new Date(),
             },
-          })
-          .returning();
+          });
+        const [menu] = await tx
+          .select()
+          .from(mealMenuPlans)
+          .where(
+            and(
+              eq(mealMenuPlans.branchId, branch.id),
+              eq(mealMenuPlans.menuDate, parsed.data.menuDate),
+              eq(mealMenuPlans.mealType, parsed.data.mealType)
+            )
+          )
+          .limit(1);
 
         if (parsed.data.isSpecial) {
           const activeResidents = await tx
@@ -833,7 +847,7 @@ kitchenRouter.put(
         });
       }
 
-      const [saved] = await db
+      await db
         .insert(residentDietaryPreferences)
         .values({
           organizationId: orgId,
@@ -846,8 +860,7 @@ kitchenRouter.put(
           defaultOptIn: parsed.data.defaultOptIn,
           updatedByUserId: req.auth!.user.id,
         })
-        .onConflictDoUpdate({
-          target: [residentDietaryPreferences.organizationId, residentDietaryPreferences.residentUserId],
+        .onDuplicateKeyUpdate({
           set: {
             branchId: profile.branchId,
             residentProfileId: profile.id,
@@ -858,8 +871,17 @@ kitchenRouter.put(
             updatedByUserId: req.auth!.user.id,
             updatedAt: new Date(),
           },
-        })
-        .returning();
+        });
+      const [saved] = await db
+        .select()
+        .from(residentDietaryPreferences)
+        .where(
+          and(
+            eq(residentDietaryPreferences.organizationId, orgId),
+            eq(residentDietaryPreferences.residentUserId, profile.userId)
+          )
+        )
+        .limit(1);
 
       await recordAuditEvent({
         organizationId: orgId,
@@ -1196,7 +1218,7 @@ kitchenRouter.put(
         });
       }
 
-      const [saved] = await db
+      await db
         .insert(mealOptOuts)
         .values({
           organizationId: orgId,
@@ -1207,21 +1229,26 @@ kitchenRouter.put(
           decision: parsed.data.decision as MealPreferenceDecision,
           reason: parsed.data.reason || null,
         })
-        .onConflictDoUpdate({
-          target: [
-            mealOptOuts.organizationId,
-            mealOptOuts.residentUserId,
-            mealOptOuts.mealDate,
-            mealOptOuts.mealType,
-          ],
+        .onDuplicateKeyUpdate({
           set: {
             branchId: profile.branchId,
             decision: parsed.data.decision as MealPreferenceDecision,
             reason: parsed.data.reason || null,
             updatedAt: new Date(),
           },
-        })
-        .returning();
+        });
+      const [saved] = await db
+        .select()
+        .from(mealOptOuts)
+        .where(
+          and(
+            eq(mealOptOuts.organizationId, orgId),
+            eq(mealOptOuts.residentUserId, profile.userId),
+            eq(mealOptOuts.mealDate, parsed.data.mealDate),
+            eq(mealOptOuts.mealType, parsed.data.mealType)
+          )
+        )
+        .limit(1);
 
       await recordAuditEvent({
         organizationId: orgId,
@@ -1406,22 +1433,19 @@ kitchenRouter.post(
         `KS-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
       const created = await db.transaction(async (tx) => {
-        const [item] = await tx
-          .insert(kitchenStockItems)
-          .values({
-            organizationId: orgId,
-            branchId: branch.id,
-            itemCode,
-            name: parsed.data.name,
-            category: parsed.data.category,
-            unit: parsed.data.unit,
-            quantityOnHand: millisToQty(initialMillis),
-            reorderLevel: millisToQty(reorderMillis),
-            lastUnitCost: normalizedCost,
-            storageLocation: parsed.data.storageLocation || null,
-            notes: parsed.data.notes || null,
-          })
-          .returning();
+        const item = await insertOneAndFetch(tx, kitchenStockItems, {
+          organizationId: orgId,
+          branchId: branch.id,
+          itemCode,
+          name: parsed.data.name,
+          category: parsed.data.category,
+          unit: parsed.data.unit,
+          quantityOnHand: millisToQty(initialMillis),
+          reorderLevel: millisToQty(reorderMillis),
+          lastUnitCost: normalizedCost,
+          storageLocation: parsed.data.storageLocation || null,
+          notes: parsed.data.notes || null,
+        });
 
         if (initialMillis > 0n) {
           await tx.insert(kitchenStockMovements).values({
@@ -1560,31 +1584,24 @@ kitchenRouter.post(
           };
         }
 
-        const [updatedItem] = await tx
-          .update(kitchenStockItems)
-          .set({
-            quantityOnHand: movement.balanceAfter,
-            ...(normalizedUnitCost ? { lastUnitCost: normalizedUnitCost } : {}),
-            updatedAt: new Date(),
-          })
-          .where(eq(kitchenStockItems.id, lockedItem.id))
-          .returning();
+        const updatedItem = (await updateOneAndFetch(tx, kitchenStockItems, lockedItem.id, {
+          quantityOnHand: movement.balanceAfter,
+          ...(normalizedUnitCost ? { lastUnitCost: normalizedUnitCost } : {}),
+          updatedAt: new Date(),
+        }))!;
 
-        const [movementRow] = await tx
-          .insert(kitchenStockMovements)
-          .values({
-            organizationId: lockedItem.organizationId,
-            branchId: lockedItem.branchId,
-            stockItemId: lockedItem.id,
-            movementType: parsed.data.movementType,
-            quantityDelta: movement.quantityDelta,
-            balanceAfter: movement.balanceAfter,
-            unitCost: normalizedUnitCost,
-            reason: parsed.data.reason.trim(),
-            recordedByUserId: req.auth!.user.id,
-            recordedByEmail: req.auth!.user.email,
-          })
-          .returning();
+        const movementRow = await insertOneAndFetch(tx, kitchenStockMovements, {
+          organizationId: lockedItem.organizationId,
+          branchId: lockedItem.branchId,
+          stockItemId: lockedItem.id,
+          movementType: parsed.data.movementType,
+          quantityDelta: movement.quantityDelta,
+          balanceAfter: movement.balanceAfter,
+          unitCost: normalizedUnitCost,
+          reason: parsed.data.reason.trim(),
+          recordedByUserId: req.auth!.user.id,
+          recordedByEmail: req.auth!.user.email,
+        });
 
         if (movement.crossedIntoLowStock) {
           await notifyKitchenAndManagers(tx, {

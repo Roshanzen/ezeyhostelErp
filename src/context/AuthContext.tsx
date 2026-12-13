@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import {
   onAuthStateChanged,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
   type User as FirebaseUser,
@@ -21,6 +22,7 @@ interface AuthContextValue {
   loading: boolean;
   authError: string | null;
   signInWithGoogle: () => Promise<void>;
+  signInWithEmail: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   revokeAllSessions: () => Promise<void>;
@@ -85,6 +87,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const signInWithEmail = useCallback(async (email: string, password: string) => {
+    setAuthError(null);
+    try {
+      await signInWithEmailAndPassword(auth, email.trim(), password);
+    } catch (error: unknown) {
+      setAuthError(
+        error instanceof Error ? error.message : 'Email sign-in could not be completed.'
+      );
+    }
+  }, []);
+
   const signOut = useCallback(async () => {
     setAuthError(null);
     await firebaseSignOut(auth);
@@ -108,6 +121,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loading,
         authError,
         signInWithGoogle,
+        signInWithEmail,
         signOut,
         refreshProfile: hydrateFromBackend,
         revokeAllSessions,

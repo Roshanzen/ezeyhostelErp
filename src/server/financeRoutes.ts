@@ -1,14 +1,18 @@
 import crypto from 'node:crypto';
 import express, { type Response } from 'express';
+import multer from 'multer';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
+import { insertOneAndFetch, isDuplicateKeyError, updateOneAndFetch } from '../db/mysqlHelpers.ts';
 import {
   branches,
   expenses,
   invoiceAdjustments,
   invoices,
   notifications,
+  organizations,
+  paymentProofSubmissions,
   payments,
   residentGuardianLinks,
   residentProfiles,
@@ -27,7 +31,15 @@ import {
   positiveMoneyToCents,
 } from './financeRules.ts';
 import { normalizeDecimalMoney } from './hostelRules.ts';
+import { buildReceiptPdfBuffer, validatePaymentProofDecision } from './mobileOpsRules.ts';
 import { createRateLimiter } from './rateLimit.ts';
+import {
+  ALLOWED_MIME_TYPES,
+  MAX_FILE_SIZE_BYTES,
+  generateStorageKey,
+  sanitizeOriginalFileName,
+  writeVaultBuffer,
+} from './vault.ts';
 
 const financeRouter = express.Router();
 
@@ -76,11 +88,7 @@ function sendValidationError(res: Response, error: z.ZodError) {
 
 function handleServerError(res: Response, error: unknown, fallbackMessage: string) {
   console.error(fallbackMessage, error);
-  const pgCode =
-    (error as { code?: string; cause?: { code?: string } })?.code ||
-    (error as { cause?: { code?: string } })?.cause?.code;
-
-  if (pgCode === '23505') {
+  if (isDuplicateKeyError(error)) {
     return res.status(409).json({
       error: {
         code: 'DUPLICATE_FINANCIAL_RECORD',
@@ -354,51 +362,56 @@ financeRouter.post(
 
         for (const r of billable) {
           const lockKey = buildMonthlyRentLock(orgId, r.userId, parsed.data.billingMonth);
+          const [existingInvoice] = await tx
+            .select({ id: invoices.id })
+            .from(invoices)
+            .where(eq(invoices.monthlyRentLock, lockKey))
+            .limit(1);
+
+          if (existingInvoice) {
+            skippedCount += 1;
+            continue;
+          }
+
+          const invId = crypto.randomUUID();
           const invNumber = generateFinanceCode('INV');
 
-          const inserted = await tx
-            .insert(invoices)
-            .values({
-              organizationId: orgId,
-              branchId: r.branchId,
-              invoiceNumber: invNumber,
-              residentProfileId: r.profileId,
-              residentUserId: r.userId,
-              invoiceType: 'monthly_rent',
-              billingMonth: parsed.data.billingMonth,
-              monthlyRentLock: lockKey,
-              issueDate,
-              dueDate: parsed.data.dueDate,
-              currency: r.currency,
-              baseAmount: r.agreedMonthlyRent,
-              adjustmentAmount: '0.00',
-              totalAmount: r.agreedMonthlyRent,
-              paidAmount: '0.00',
-              balanceDue: r.agreedMonthlyRent,
-              status: 'unpaid',
-              notes:
-                parsed.data.notes ||
-                `Monthly hostel rent for ${parsed.data.billingMonth} (${r.residentCode}).`,
-              createdByUserId: req.auth!.user.id,
-            })
-            .onConflictDoNothing({ target: invoices.monthlyRentLock })
-            .returning({ id: invoices.id, invoiceNumber: invoices.invoiceNumber });
+          await tx.insert(invoices).values({
+            id: invId,
+            organizationId: orgId,
+            branchId: r.branchId,
+            invoiceNumber: invNumber,
+            residentProfileId: r.profileId,
+            residentUserId: r.userId,
+            invoiceType: 'monthly_rent',
+            billingMonth: parsed.data.billingMonth,
+            monthlyRentLock: lockKey,
+            issueDate,
+            dueDate: parsed.data.dueDate,
+            currency: r.currency,
+            baseAmount: r.agreedMonthlyRent,
+            adjustmentAmount: '0.00',
+            totalAmount: r.agreedMonthlyRent,
+            paidAmount: '0.00',
+            balanceDue: r.agreedMonthlyRent,
+            status: 'unpaid',
+            notes:
+              parsed.data.notes ||
+              `Monthly hostel rent for ${parsed.data.billingMonth} (${r.residentCode}).`,
+            createdByUserId: req.auth!.user.id,
+          });
 
-          if (inserted.length > 0) {
-            createdCount += 1;
-            createdIds.push(inserted[0].id);
+          createdCount += 1;
+          createdIds.push(invId);
 
-            await notifyBillingParties(tx, {
-              organizationId: orgId,
-              branchId: r.branchId,
-              residentUserId: r.userId,
-              senderUserId: req.auth!.user.id,
-              title: `Monthly Rent Invoice Issued (${parsed.data.billingMonth})`,
-              message: `Invoice ${inserted[0].invoiceNumber} for ${r.currency} ${r.agreedMonthlyRent} is due on ${parsed.data.dueDate}.`,
-            });
-          } else {
-            skippedCount += 1;
-          }
+          await notifyBillingParties(tx, {
+            organizationId: orgId,
+            branchId: r.branchId,
+            residentUserId: r.userId,
+            senderUserId: req.auth!.user.id,
+            title: `Monthly Rent Invoice Issued (${parsed.data.billingMonth})`,
+            message: `Invoice ${invNumber} for ${r.currency} ${r.agreedMonthlyRent} is due on ${parsed.data.dueDate}.`,
+          });
         }
 
         return {
@@ -500,30 +513,27 @@ financeRouter.post(
       const invoiceNumber = generateFinanceCode('INV');
 
       const created = await db.transaction(async (tx) => {
-        const [inv] = await tx
-          .insert(invoices)
-          .values({
-            organizationId: orgId,
-            branchId: profile.branchId,
-            invoiceNumber,
-            residentProfileId: profile.id,
-            residentUserId: profile.userId,
-            invoiceType: parsed.data.invoiceType,
-            billingMonth: parsed.data.billingMonth || null,
-            monthlyRentLock: monthlyLock,
-            issueDate,
-            dueDate: parsed.data.dueDate,
-            currency: profile.currency,
-            baseAmount: amountNorm,
-            adjustmentAmount: '0.00',
-            totalAmount: amountNorm,
-            paidAmount: '0.00',
-            balanceDue: amountNorm,
-            status: 'unpaid',
-            notes: parsed.data.notes || null,
-            createdByUserId: req.auth!.user.id,
-          })
-          .returning();
+        const inv = await insertOneAndFetch(tx, invoices, {
+          organizationId: orgId,
+          branchId: profile.branchId,
+          invoiceNumber,
+          residentProfileId: profile.id,
+          residentUserId: profile.userId,
+          invoiceType: parsed.data.invoiceType,
+          billingMonth: parsed.data.billingMonth || null,
+          monthlyRentLock: monthlyLock,
+          issueDate,
+          dueDate: parsed.data.dueDate,
+          currency: profile.currency,
+          baseAmount: amountNorm,
+          adjustmentAmount: '0.00',
+          totalAmount: amountNorm,
+          paidAmount: '0.00',
+          balanceDue: amountNorm,
+          status: 'unpaid',
+          notes: parsed.data.notes || null,
+          createdByUserId: req.auth!.user.id,
+        });
 
         await notifyBillingParties(tx, {
           organizationId: orgId,
@@ -627,32 +637,25 @@ financeRouter.post(
           };
         }
 
-        const [adj] = await tx
-          .insert(invoiceAdjustments)
-          .values({
-            organizationId: locked.organizationId,
-            branchId: locked.branchId,
-            invoiceId: locked.id,
-            adjustmentType: parsed.data.adjustmentType,
-            amount: calc.normalizedAmount!,
-            signedDelta: calc.signedDelta!,
-            reason: parsed.data.reason,
-            createdByUserId: req.auth!.user.id,
-            createdByEmail: req.auth!.user.email,
-          })
-          .returning();
+        const adj = await insertOneAndFetch(tx, invoiceAdjustments, {
+          organizationId: locked.organizationId,
+          branchId: locked.branchId,
+          invoiceId: locked.id,
+          adjustmentType: parsed.data.adjustmentType,
+          amount: calc.normalizedAmount!,
+          signedDelta: calc.signedDelta!,
+          reason: parsed.data.reason,
+          createdByUserId: req.auth!.user.id,
+          createdByEmail: req.auth!.user.email,
+        });
 
-        const [updatedInvoice] = await tx
-          .update(invoices)
-          .set({
-            adjustmentAmount: calc.newAdjustmentAmount!,
-            totalAmount: calc.newTotalAmount!,
-            balanceDue: calc.newBalanceDue!,
-            status: calc.newStatus!,
-            updatedAt: new Date(),
-          })
-          .where(eq(invoices.id, locked.id))
-          .returning();
+        const updatedInvoice = (await updateOneAndFetch(tx, invoices, locked.id, {
+          adjustmentAmount: calc.newAdjustmentAmount!,
+          totalAmount: calc.newTotalAmount!,
+          balanceDue: calc.newBalanceDue!,
+          status: calc.newStatus!,
+          updatedAt: new Date(),
+        }))!;
 
         await notifyBillingParties(tx, {
           organizationId: locked.organizationId,
@@ -754,18 +757,14 @@ financeRouter.post(
         }
 
         const now = new Date();
-        const [updated] = await tx
-          .update(invoices)
-          .set({
-            status: 'void',
-            balanceDue: '0.00',
-            monthlyRentLock: null, // Free lock so corrected monthly invoice may be issued
-            voidedAt: now,
-            voidReason: parsed.data.reason,
-            updatedAt: now,
-          })
-          .where(eq(invoices.id, locked.id))
-          .returning();
+        const updated = (await updateOneAndFetch(tx, invoices, locked.id, {
+          status: 'void',
+          balanceDue: '0.00',
+          monthlyRentLock: null, // Free lock so corrected monthly invoice may be issued
+          voidedAt: now,
+          voidReason: parsed.data.reason,
+          updatedAt: now,
+        }))!;
 
         return { ok: true as const, invoice: updated };
       });
@@ -944,35 +943,28 @@ financeRouter.post(
         const now = new Date();
         const receiptNumber = generateFinanceCode('RCP');
 
-        const [payment] = await tx
-          .insert(payments)
-          .values({
-            organizationId: locked.organizationId,
-            branchId: locked.branchId,
-            invoiceId: locked.id,
-            residentUserId: locked.residentUserId,
-            receiptNumber,
-            amount: calc.normalizedPayment!,
-            currency: locked.currency,
-            paymentMethod: parsed.data.paymentMethod,
-            referenceNumber: parsed.data.referenceNumber || null,
-            paidAt: now,
-            notes: parsed.data.notes || null,
-            recordedByUserId: req.auth!.user.id,
-            recordedByEmail: req.auth!.user.email,
-          })
-          .returning();
+        const payment = await insertOneAndFetch(tx, payments, {
+          organizationId: locked.organizationId,
+          branchId: locked.branchId,
+          invoiceId: locked.id,
+          residentUserId: locked.residentUserId,
+          receiptNumber,
+          amount: calc.normalizedPayment!,
+          currency: locked.currency,
+          paymentMethod: parsed.data.paymentMethod,
+          referenceNumber: parsed.data.referenceNumber || null,
+          paidAt: now,
+          notes: parsed.data.notes || null,
+          recordedByUserId: req.auth!.user.id,
+          recordedByEmail: req.auth!.user.email,
+        });
 
-        const [updatedInvoice] = await tx
-          .update(invoices)
-          .set({
-            paidAmount: calc.newPaidAmount!,
-            balanceDue: calc.newBalanceDue!,
-            status: calc.newStatus!,
-            updatedAt: now,
-          })
-          .where(eq(invoices.id, locked.id))
-          .returning();
+        const updatedInvoice = (await updateOneAndFetch(tx, invoices, locked.id, {
+          paidAmount: calc.newPaidAmount!,
+          balanceDue: calc.newBalanceDue!,
+          status: calc.newStatus!,
+          updatedAt: now,
+        }))!;
 
         await notifyBillingParties(tx, {
           organizationId: locked.organizationId,
@@ -1168,26 +1160,23 @@ financeRouter.post(
       }
 
       const expenseCode = generateFinanceCode('EXP');
-      const [created] = await db
-        .insert(expenses)
-        .values({
-          organizationId: orgId,
-          branchId: parsed.data.branchId,
-          expenseCode,
-          category: parsed.data.category,
-          title: parsed.data.title,
-          vendorName: parsed.data.vendorName || null,
-          amount: amountNorm,
-          currency: parsed.data.currency,
-          expenseDate: parsed.data.expenseDate,
-          paymentMethod: parsed.data.paymentMethod,
-          receiptFileId: parsed.data.receiptFileId || null,
-          status: 'recorded',
-          notes: parsed.data.notes || null,
-          recordedByUserId: req.auth!.user.id,
-          recordedByEmail: req.auth!.user.email,
-        })
-        .returning();
+      const created = await insertOneAndFetch(db, expenses, {
+        organizationId: orgId,
+        branchId: parsed.data.branchId,
+        expenseCode,
+        category: parsed.data.category,
+        title: parsed.data.title,
+        vendorName: parsed.data.vendorName || null,
+        amount: amountNorm,
+        currency: parsed.data.currency,
+        expenseDate: parsed.data.expenseDate,
+        paymentMethod: parsed.data.paymentMethod,
+        receiptFileId: parsed.data.receiptFileId || null,
+        status: 'recorded',
+        notes: parsed.data.notes || null,
+        recordedByUserId: req.auth!.user.id,
+        recordedByEmail: req.auth!.user.email,
+      });
 
       await recordAuditEvent({
         organizationId: orgId,
@@ -1250,15 +1239,11 @@ financeRouter.patch(
       });
       if (!decision) return;
 
-      const [updated] = await db
-        .update(expenses)
-        .set({
-          status: parsed.data.status,
-          ...(parsed.data.notes !== undefined ? { notes: parsed.data.notes } : {}),
-          updatedAt: new Date(),
-        })
-        .where(eq(expenses.id, expenseId))
-        .returning();
+      const updated = (await updateOneAndFetch(db, expenses, expenseId, {
+        status: parsed.data.status,
+        ...(parsed.data.notes !== undefined ? { notes: parsed.data.notes } : {}),
+        updatedAt: new Date(),
+      }))!;
 
       await recordAuditEvent({
         organizationId: existing.organizationId,
@@ -1379,6 +1364,590 @@ financeRouter.get(
     } catch (error) {
       return handleServerError(res, error, 'Failed to compute financial summary.');
     }
+  }
+);
+
+const proofUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_FILE_SIZE_BYTES,
+    files: 1,
+  },
+});
+
+const proofDecisionSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  rejectionReason: z.string().trim().max(300).optional().nullable(),
+});
+
+// ============================================================================
+// 5. RESIDENT / GUARDIAN BANK PROOFS, PDF RECEIPTS & GATEWAY-GATED DYNAMIC QR
+// ============================================================================
+financeRouter.get(
+  '/organizations/:orgId/payment-proofs',
+  async (req: AuthenticatedRequest, res) => {
+    const orgId = parseUuid(req.params.orgId, 'organizationId', res);
+    if (!orgId) return;
+
+    const callerIsGuardian = isCallerGuardianForOrg(req, orgId);
+    const decision = await enforceTenantAccess(req, res, {
+      organizationId: orgId,
+      capability: callerIsGuardian ? 'finance:guardian_read' : 'finance:read',
+      resourceType: 'payment_proof',
+    });
+    if (!decision) return;
+
+    try {
+      const conditions = [eq(paymentProofSubmissions.organizationId, orgId)];
+
+      if (decision.effectiveRole === 'guardian') {
+        const myLinks = await db
+          .select({ residentUserId: residentGuardianLinks.residentUserId })
+          .from(residentGuardianLinks)
+          .where(
+            and(
+              eq(residentGuardianLinks.organizationId, orgId),
+              eq(residentGuardianLinks.guardianUserId, req.auth!.user.id),
+              eq(residentGuardianLinks.status, 'active')
+            )
+          );
+        const linkedIds = myLinks.map((l) => l.residentUserId);
+        if (linkedIds.length === 0) {
+          return res.json({ data: [], meta: { total: 0 } });
+        }
+        conditions.push(inArray(paymentProofSubmissions.residentUserId, linkedIds));
+      } else if (decision.effectiveRole === 'resident') {
+        conditions.push(eq(paymentProofSubmissions.residentUserId, req.auth!.user.id));
+      } else if (decision.allowedBranchIds !== 'all') {
+        if (decision.allowedBranchIds.length === 0) {
+          return res.json({ data: [], meta: { total: 0 } });
+        }
+        conditions.push(inArray(paymentProofSubmissions.branchId, decision.allowedBranchIds));
+      }
+
+      const rows = await db
+        .select({
+          id: paymentProofSubmissions.id,
+          organizationId: paymentProofSubmissions.organizationId,
+          branchId: paymentProofSubmissions.branchId,
+          branchName: branches.name,
+          invoiceId: paymentProofSubmissions.invoiceId,
+          invoiceNumber: invoices.invoiceNumber,
+          residentUserId: paymentProofSubmissions.residentUserId,
+          residentName: users.fullName,
+          submittedByUserId: paymentProofSubmissions.submittedByUserId,
+          payerLabel: paymentProofSubmissions.payerLabel,
+          referenceId: paymentProofSubmissions.referenceId,
+          amount: paymentProofSubmissions.amount,
+          currency: paymentProofSubmissions.currency,
+          secureFileId: paymentProofSubmissions.secureFileId,
+          status: paymentProofSubmissions.status,
+          rejectionReason: paymentProofSubmissions.rejectionReason,
+          reviewedAt: paymentProofSubmissions.reviewedAt,
+          paymentId: paymentProofSubmissions.paymentId,
+          createdAt: paymentProofSubmissions.createdAt,
+        })
+        .from(paymentProofSubmissions)
+        .innerJoin(branches, eq(paymentProofSubmissions.branchId, branches.id))
+        .innerJoin(invoices, eq(paymentProofSubmissions.invoiceId, invoices.id))
+        .innerJoin(users, eq(paymentProofSubmissions.residentUserId, users.id))
+        .where(and(...conditions))
+        .orderBy(desc(paymentProofSubmissions.createdAt))
+        .limit(200);
+
+      return res.json({ data: rows, meta: { total: rows.length } });
+    } catch (error) {
+      return handleServerError(res, error, 'Failed to load payment proof submissions.');
+    }
+  }
+);
+
+financeRouter.post(
+  '/organizations/:orgId/invoices/:invoiceId/bank-proofs',
+  writeLimiter,
+  proofUpload.single('receiptImage'),
+  async (req: AuthenticatedRequest, res) => {
+    const orgId = parseUuid(req.params.orgId, 'organizationId', res);
+    if (!orgId) return;
+    const invoiceId = parseUuid(req.params.invoiceId, 'invoiceId', res);
+    if (!invoiceId) return;
+
+    const callerIsGuardian = isCallerGuardianForOrg(req, orgId);
+    const decision = await enforceTenantAccess(req, res, {
+      organizationId: orgId,
+      capability: callerIsGuardian ? 'finance:guardian_read' : 'finance:read',
+      resourceType: 'payment_proof',
+      resourceId: invoiceId,
+    });
+    if (!decision) return;
+
+    const file = req.file;
+    if (!file) {
+      return res.status(400).json({
+        error: { code: 'FILE_REQUIRED', message: 'Receipt image or PDF proof is required.' },
+      });
+    }
+    if (!ALLOWED_MIME_TYPES.has(file.mimetype)) {
+      return res.status(400).json({
+        error: {
+          code: 'UNSUPPORTED_FILE_TYPE',
+          message: 'Allowed receipt types are PNG, JPEG, WEBP, and PDF.',
+        },
+      });
+    }
+
+    const referenceId = String(req.body?.referenceId ?? '').trim();
+    const rawAmount = req.body?.amount ?? req.body?.amountNpr;
+    if (referenceId.length < 3 || referenceId.length > 120) {
+      return res.status(400).json({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Bank transaction referenceId (3-120 chars) is required.',
+        },
+      });
+    }
+
+    const amountCents = positiveMoneyToCents(rawAmount);
+    if (amountCents === null) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_AMOUNT',
+          message: 'Payment proof amount must be a positive number.',
+        },
+      });
+    }
+
+    try {
+      const [invoice] = await db
+        .select()
+        .from(invoices)
+        .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, orgId)))
+        .limit(1);
+
+      if (!invoice) {
+        return res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Invoice not found.' },
+        });
+      }
+      if (invoice.status === 'void' || invoice.status === 'paid') {
+        return res.status(409).json({
+          error: {
+            code: 'INVOICE_NOT_PAYABLE',
+            message: `Cannot submit payment proof for an invoice in '${invoice.status}' state.`,
+          },
+        });
+      }
+
+      if (decision.effectiveRole === 'resident' && invoice.residentUserId !== req.auth!.user.id) {
+        return res.status(403).json({
+          error: {
+            code: 'RESIDENT_SELF_ONLY',
+            message: 'Residents can only submit payment proofs for their own invoices.',
+          },
+        });
+      }
+
+      if (decision.effectiveRole === 'guardian') {
+        const [link] = await db
+          .select({ id: residentGuardianLinks.id })
+          .from(residentGuardianLinks)
+          .where(
+            and(
+              eq(residentGuardianLinks.organizationId, orgId),
+              eq(residentGuardianLinks.guardianUserId, req.auth!.user.id),
+              eq(residentGuardianLinks.residentUserId, invoice.residentUserId),
+              eq(residentGuardianLinks.status, 'active')
+            )
+          )
+          .limit(1);
+        if (!link) {
+          return res.status(403).json({
+            error: {
+              code: 'GUARDIAN_UNLINKED_RESIDENT',
+              message: 'You are not actively linked to this resident.',
+            },
+          });
+        }
+      } else if (
+        decision.allowedBranchIds !== 'all' &&
+        !decision.allowedBranchIds.includes(invoice.branchId)
+      ) {
+        return res.status(403).json({
+          error: {
+            code: 'CROSS_BRANCH_DENIED',
+            message: 'Invoice branch is outside your authorized branch scope.',
+          },
+        });
+      }
+
+      const storageKey = generateStorageKey();
+      const safeOriginal = sanitizeOriginalFileName(file.originalname || 'bank-proof.jpg');
+      await writeVaultBuffer(storageKey, file.buffer);
+
+      const normalizedAmount = centsToMoney(amountCents);
+      const payerLabel =
+        decision.effectiveRole === 'guardian'
+          ? 'Guardian'
+          : decision.effectiveRole === 'resident'
+            ? 'Resident'
+            : 'Staff';
+
+      const created = await db.transaction(async (tx) => {
+        const vaultFile = await insertOneAndFetch(tx, secureFiles, {
+          organizationId: orgId,
+          branchId: invoice.branchId,
+          uploadedByUserId: req.auth!.user.id,
+          subjectUserId: invoice.residentUserId,
+          originalName: safeOriginal,
+          storageKey,
+          mimeType: file.mimetype,
+          sizeBytes: file.size,
+          category: 'billing_document',
+          visibilityScope: 'guardian_billing',
+        });
+
+        const proof = await insertOneAndFetch(tx, paymentProofSubmissions, {
+          organizationId: orgId,
+          branchId: invoice.branchId,
+          invoiceId: invoice.id,
+          residentUserId: invoice.residentUserId,
+          submittedByUserId: req.auth!.user.id,
+          payerLabel,
+          referenceId,
+          amount: normalizedAmount,
+          currency: invoice.currency,
+          secureFileId: vaultFile.id,
+          status: 'pending_verification',
+        });
+
+        return proof;
+      });
+
+      await recordAuditEvent({
+        organizationId: orgId,
+        branchId: invoice.branchId,
+        actorUserId: req.auth!.user.id,
+        actorEmail: req.auth!.user.email,
+        actorRole: decision.effectiveRole!,
+        action: 'finance.bank_proof_submitted',
+        resourceType: 'payment_proof',
+        resourceId: created.id,
+        metadata: { invoiceId: invoice.id, referenceId, amount: normalizedAmount },
+        req,
+      });
+
+      return res.status(201).json({ data: created });
+    } catch (error) {
+      return handleServerError(res, error, 'Failed to submit bank payment proof.');
+    }
+  }
+);
+
+financeRouter.post(
+  '/organizations/:orgId/payment-proofs/:proofId/decision',
+  writeLimiter,
+  async (req: AuthenticatedRequest, res) => {
+    const orgId = parseUuid(req.params.orgId, 'organizationId', res);
+    if (!orgId) return;
+    const proofId = parseUuid(req.params.proofId, 'proofId', res);
+    if (!proofId) return;
+
+    const parsed = proofDecisionSchema.safeParse(req.body);
+    if (!parsed.success) return sendValidationError(res, parsed.error);
+
+    try {
+      const [preview] = await db
+        .select()
+        .from(paymentProofSubmissions)
+        .where(
+          and(
+            eq(paymentProofSubmissions.id, proofId),
+            eq(paymentProofSubmissions.organizationId, orgId)
+          )
+        )
+        .limit(1);
+
+      if (!preview) {
+        return res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Payment proof submission not found.' },
+        });
+      }
+
+      const decision = await enforceTenantAccess(req, res, {
+        organizationId: orgId,
+        branchId: preview.branchId,
+        capability: 'payment:record',
+        resourceType: 'payment_proof',
+        resourceId: proofId,
+      });
+      if (!decision) return;
+
+      const result = await db.transaction(async (tx) => {
+        const [lockedProof] = await tx
+          .select()
+          .from(paymentProofSubmissions)
+          .where(eq(paymentProofSubmissions.id, proofId))
+          .for('update');
+
+        const decisionCheck = validatePaymentProofDecision({
+          currentStatus: lockedProof.status,
+          decision: parsed.data.decision,
+          rejectionReason: parsed.data.rejectionReason,
+        });
+        if (!decisionCheck.ok) {
+          return { ok: false as const, status: 409, code: decisionCheck.code, message: decisionCheck.message };
+        }
+
+        const now = new Date();
+        if (parsed.data.decision === 'rejected') {
+          const rejected = (await updateOneAndFetch(tx, paymentProofSubmissions, proofId, {
+            status: 'rejected',
+            rejectionReason: parsed.data.rejectionReason!.trim(),
+            reviewedByUserId: req.auth!.user.id,
+            reviewedAt: now,
+            updatedAt: now,
+          }))!;
+          return { ok: true as const, proof: rejected, payment: null };
+        }
+
+        const [lockedInvoice] = await tx
+          .select()
+          .from(invoices)
+          .where(eq(invoices.id, lockedProof.invoiceId))
+          .for('update');
+
+        const calc = applyPaymentToInvoice({
+          invoiceStatus: lockedInvoice.status,
+          totalAmount: lockedInvoice.totalAmount,
+          currentPaidAmount: lockedInvoice.paidAmount,
+          paymentAmount: lockedProof.amount,
+        });
+
+        if (!calc.valid) {
+          return {
+            ok: false as const,
+            status: 409,
+            code: calc.code || 'PAYMENT_REJECTED',
+            message: calc.message || 'Invoice cannot accept this payment amount.',
+          };
+        }
+
+        const receiptNumber = generateFinanceCode('RCP');
+        const payment = await insertOneAndFetch(tx, payments, {
+          organizationId: lockedInvoice.organizationId,
+          branchId: lockedInvoice.branchId,
+          invoiceId: lockedInvoice.id,
+          residentUserId: lockedInvoice.residentUserId,
+          receiptNumber,
+          amount: calc.normalizedPayment!,
+          currency: lockedInvoice.currency,
+          paymentMethod: 'bank_transfer',
+          referenceNumber: lockedProof.referenceId,
+          paidAt: now,
+          notes: `Verified bank proof (${lockedProof.payerLabel})`,
+          recordedByUserId: req.auth!.user.id,
+          recordedByEmail: req.auth!.user.email,
+        });
+
+        await tx
+          .update(invoices)
+          .set({
+            paidAmount: calc.newPaidAmount!,
+            balanceDue: calc.newBalanceDue!,
+            status: calc.newStatus!,
+            updatedAt: now,
+          })
+          .where(eq(invoices.id, lockedInvoice.id));
+
+        const approved = (await updateOneAndFetch(tx, paymentProofSubmissions, proofId, {
+          status: 'approved',
+          reviewedByUserId: req.auth!.user.id,
+          reviewedAt: now,
+          paymentId: payment.id,
+          updatedAt: now,
+        }))!;
+
+        await notifyBillingParties(tx, {
+          organizationId: lockedInvoice.organizationId,
+          branchId: lockedInvoice.branchId,
+          residentUserId: lockedInvoice.residentUserId,
+          senderUserId: req.auth!.user.id,
+          title: `Bank Proof Verified: ${receiptNumber}`,
+          message: `Payment of ${lockedInvoice.currency} ${calc.normalizedPayment} for ${lockedInvoice.invoiceNumber} has been verified.`,
+        });
+
+        return { ok: true as const, proof: approved, payment };
+      });
+
+      if (!result.ok) {
+        return res.status(result.status).json({
+          error: { code: result.code, message: result.message },
+        });
+      }
+
+      await recordAuditEvent({
+        organizationId: orgId,
+        branchId: preview.branchId,
+        actorUserId: req.auth!.user.id,
+        actorEmail: req.auth!.user.email,
+        actorRole: decision.effectiveRole!,
+        action: `finance.bank_proof_${parsed.data.decision}`,
+        resourceType: 'payment_proof',
+        resourceId: proofId,
+        metadata: { invoiceId: preview.invoiceId, paymentId: result.payment?.id ?? null },
+        req,
+      });
+
+      return res.json({ data: result });
+    } catch (error) {
+      return handleServerError(res, error, 'Failed to process bank payment proof decision.');
+    }
+  }
+);
+
+financeRouter.get(
+  '/organizations/:orgId/invoices/:invoiceId/receipt.pdf',
+  async (req: AuthenticatedRequest, res) => {
+    const orgId = parseUuid(req.params.orgId, 'organizationId', res);
+    if (!orgId) return;
+    const invoiceId = parseUuid(req.params.invoiceId, 'invoiceId', res);
+    if (!invoiceId) return;
+
+    const callerIsGuardian = isCallerGuardianForOrg(req, orgId);
+    const decision = await enforceTenantAccess(req, res, {
+      organizationId: orgId,
+      capability: callerIsGuardian ? 'finance:guardian_read' : 'finance:read',
+      resourceType: 'invoice_receipt',
+      resourceId: invoiceId,
+    });
+    if (!decision) return;
+
+    try {
+      const [row] = await db
+        .select({
+          invoice: invoices,
+          orgName: organizations.name,
+          branchName: branches.name,
+          residentName: users.fullName,
+          residentEmail: users.email,
+        })
+        .from(invoices)
+        .innerJoin(organizations, eq(invoices.organizationId, organizations.id))
+        .innerJoin(branches, eq(invoices.branchId, branches.id))
+        .innerJoin(users, eq(invoices.residentUserId, users.id))
+        .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, orgId)))
+        .limit(1);
+
+      if (!row) {
+        return res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Invoice not found.' },
+        });
+      }
+
+      if (decision.effectiveRole === 'resident' && row.invoice.residentUserId !== req.auth!.user.id) {
+        return res.status(403).json({
+          error: { code: 'RESIDENT_SELF_ONLY', message: 'Access denied to another resident invoice.' },
+        });
+      }
+
+      if (decision.effectiveRole === 'guardian') {
+        const [link] = await db
+          .select({ id: residentGuardianLinks.id })
+          .from(residentGuardianLinks)
+          .where(
+            and(
+              eq(residentGuardianLinks.organizationId, orgId),
+              eq(residentGuardianLinks.guardianUserId, req.auth!.user.id),
+              eq(residentGuardianLinks.residentUserId, row.invoice.residentUserId),
+              eq(residentGuardianLinks.status, 'active')
+            )
+          )
+          .limit(1);
+        if (!link) {
+          return res.status(403).json({
+            error: { code: 'GUARDIAN_UNLINKED_RESIDENT', message: 'Resident is not linked to your guardian account.' },
+          });
+        }
+      } else if (
+        decision.allowedBranchIds !== 'all' &&
+        !decision.allowedBranchIds.includes(row.invoice.branchId)
+      ) {
+        return res.status(403).json({
+          error: { code: 'CROSS_BRANCH_DENIED', message: 'Invoice is outside your authorized branch scope.' },
+        });
+      }
+
+      const invoicePayments = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.invoiceId, invoiceId))
+        .orderBy(desc(payments.paidAt));
+
+      const lines = [
+        `${row.orgName} - Official Fee Statement & Receipt`,
+        `Branch: ${row.branchName}`,
+        `Invoice: ${row.invoice.invoiceNumber} (${row.invoice.billingMonth})`,
+        `Resident: ${row.residentName} (${row.residentEmail})`,
+        `Status: ${row.invoice.status.toUpperCase()}`,
+        `Issue Date: ${row.invoice.issueDate}   Due Date: ${row.invoice.dueDate}`,
+        `Base Amount: ${row.invoice.currency} ${row.invoice.baseAmount}`,
+        `Adjustments: ${row.invoice.currency} ${row.invoice.adjustmentAmount}`,
+        `Total Amount: ${row.invoice.currency} ${row.invoice.totalAmount}`,
+        `Paid Amount: ${row.invoice.currency} ${row.invoice.paidAmount}`,
+        `Balance Due: ${row.invoice.currency} ${row.invoice.balanceDue}`,
+        '--- Payments Recorded ---',
+        ...(invoicePayments.length > 0
+          ? invoicePayments.map(
+              (p) =>
+                `${p.receiptNumber} | ${p.paymentMethod} | ${p.currency} ${p.amount} | ${p.paidAt.toISOString().slice(0, 10)}`
+            )
+          : ['No verified payments recorded yet.']),
+      ];
+
+      const pdfBuffer = buildReceiptPdfBuffer(lines);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${row.invoice.invoiceNumber}-receipt.pdf"`
+      );
+      return res.send(pdfBuffer);
+    } catch (error) {
+      return handleServerError(res, error, 'Failed to generate receipt PDF.');
+    }
+  }
+);
+
+financeRouter.post(
+  '/organizations/:orgId/payments/dynamic-qr',
+  writeLimiter,
+  async (req: AuthenticatedRequest, res) => {
+    const orgId = parseUuid(req.params.orgId, 'organizationId', res);
+    if (!orgId) return;
+
+    const callerIsGuardian = isCallerGuardianForOrg(req, orgId);
+    const decision = await enforceTenantAccess(req, res, {
+      organizationId: orgId,
+      capability: callerIsGuardian ? 'finance:guardian_read' : 'finance:read',
+      resourceType: 'dynamic_qr',
+    });
+    if (!decision) return;
+
+    if (!process.env.PAYMENT_GATEWAY_PROVIDER) {
+      return res.status(501).json({
+        error: {
+          code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          message:
+            'Dynamic QR payment gateway credentials are not configured. Submit a verified bank transfer proof instead.',
+        },
+      });
+    }
+
+    return res.status(501).json({
+      error: {
+        code: 'PAYMENT_GATEWAY_NOT_IMPLEMENTED',
+        message: 'Live merchant QR signing requires gateway adapter configuration.',
+      },
+    });
   }
 );
 

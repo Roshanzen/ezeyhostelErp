@@ -233,6 +233,8 @@ export function HostelSetupSection({
     setCatRent('12000.00');
     setCatDeposit('5000.00');
     setCatAdmissionFee('1500.00');
+    setCatCurrency('NPR');
+    setCatAmenities('Wi-Fi, Study Desk, Wardrobe');
     setDrawer('category');
   };
 
@@ -1342,6 +1344,9 @@ export function HostelSetupSection({
                     <input
                       type="text"
                       required
+                      minLength={3}
+                      maxLength={6}
+                      placeholder="NPR"
                       value={catCurrency}
                       onChange={(e) => setCatCurrency(e.target.value.toUpperCase())}
                       className="w-full h-10 px-3 rounded-lg border border-slate-300 font-mono text-xs focus:outline-none focus:border-teal-600"

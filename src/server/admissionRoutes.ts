@@ -3,6 +3,7 @@ import express, { type Response } from 'express';
 import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
+import { insertOneAndFetch, isDuplicateKeyError, updateOneAndFetch } from '../db/mysqlHelpers.ts';
 import {
   accommodationCategories,
   admissionApplications,
@@ -76,11 +77,7 @@ function sendValidationError(res: Response, error: z.ZodError) {
 
 function handleServerError(res: Response, error: unknown, fallbackMessage: string) {
   console.error(fallbackMessage, error);
-  const pgCode =
-    (error as { code?: string; cause?: { code?: string } })?.code ||
-    (error as { cause?: { code?: string } })?.cause?.code;
-
-  if (pgCode === '23505') {
+  if (isDuplicateKeyError(error)) {
     return res.status(409).json({
       error: {
         code: 'CONCURRENCY_OR_DUPLICATE_CONFLICT',
@@ -345,35 +342,32 @@ admissionRouter.post(
       const applicationCode = generateBusinessCode('ADM');
 
       const created = await db.transaction(async (tx) => {
-        const [app] = await tx
-          .insert(admissionApplications)
-          .values({
-            organizationId: orgId,
-            branchId: parsed.data.branchId,
-            applicationCode,
-            applicantUserId: existingUser?.id ?? null,
-            applicantName: parsed.data.applicantName,
-            applicantEmail: parsed.data.applicantEmail,
-            applicantPhone: parsed.data.applicantPhone || null,
-            gender: parsed.data.gender,
-            institutionOrEmployer: parsed.data.institutionOrEmployer || null,
-            emergencyContactName: parsed.data.emergencyContactName,
-            emergencyContactPhone: parsed.data.emergencyContactPhone,
-            preferredCategoryId: parsed.data.preferredCategoryId || null,
-            plannedMoveInDate: parsed.data.plannedMoveInDate,
-            agreedMonthlyRent: rent,
-            securityDeposit: deposit,
-            admissionFee: admFee,
-            currency: parsed.data.currency,
-            kycDocumentType: parsed.data.kycDocumentType || null,
-            kycDocumentRef: parsed.data.kycDocumentRef || null,
-            kycFileId: parsed.data.kycFileId || null,
-            kycStatus: 'pending',
-            status: 'submitted',
-            reviewNotes: parsed.data.reviewNotes || null,
-            createdByUserId: req.auth!.user.id,
-          })
-          .returning();
+        const app = await insertOneAndFetch(tx, admissionApplications, {
+          organizationId: orgId,
+          branchId: parsed.data.branchId,
+          applicationCode,
+          applicantUserId: existingUser?.id ?? null,
+          applicantName: parsed.data.applicantName,
+          applicantEmail: parsed.data.applicantEmail,
+          applicantPhone: parsed.data.applicantPhone || null,
+          gender: parsed.data.gender,
+          institutionOrEmployer: parsed.data.institutionOrEmployer || null,
+          emergencyContactName: parsed.data.emergencyContactName,
+          emergencyContactPhone: parsed.data.emergencyContactPhone,
+          preferredCategoryId: parsed.data.preferredCategoryId || null,
+          plannedMoveInDate: parsed.data.plannedMoveInDate,
+          agreedMonthlyRent: rent,
+          securityDeposit: deposit,
+          admissionFee: admFee,
+          currency: parsed.data.currency,
+          kycDocumentType: parsed.data.kycDocumentType || null,
+          kycDocumentRef: parsed.data.kycDocumentRef || null,
+          kycFileId: parsed.data.kycFileId || null,
+          kycStatus: 'pending',
+          status: 'submitted',
+          reviewNotes: parsed.data.reviewNotes || null,
+          createdByUserId: req.auth!.user.id,
+        });
 
         await tx.insert(residentLifecycleEvents).values({
           organizationId: orgId,
@@ -494,39 +488,35 @@ admissionRouter.patch(
 
       const now = new Date();
       const updated = await db.transaction(async (tx) => {
-        const [row] = await tx
-          .update(admissionApplications)
-          .set({
-            ...(parsed.data.status !== undefined
-              ? {
-                  status: parsed.data.status,
-                  reviewedByUserId: req.auth!.user.id,
-                  reviewedAt: now,
-                }
-              : {}),
-            ...(parsed.data.kycStatus !== undefined
-              ? {
-                  kycStatus: parsed.data.kycStatus,
-                  kycVerifiedByUserId:
-                    parsed.data.kycStatus === 'verified' ? req.auth!.user.id : existing.kycVerifiedByUserId,
-                  kycVerifiedAt:
-                    parsed.data.kycStatus === 'verified' ? now : existing.kycVerifiedAt,
-                }
-              : {}),
-            ...(parsed.data.kycDocumentType !== undefined
-              ? { kycDocumentType: parsed.data.kycDocumentType }
-              : {}),
-            ...(parsed.data.kycDocumentRef !== undefined
-              ? { kycDocumentRef: parsed.data.kycDocumentRef }
-              : {}),
-            ...(parsed.data.kycFileId !== undefined ? { kycFileId: parsed.data.kycFileId } : {}),
-            ...(parsed.data.reviewNotes !== undefined
-              ? { reviewNotes: parsed.data.reviewNotes }
-              : {}),
-            updatedAt: now,
-          })
-          .where(eq(admissionApplications.id, admissionId))
-          .returning();
+        const row = (await updateOneAndFetch(tx, admissionApplications, admissionId, {
+          ...(parsed.data.status !== undefined
+            ? {
+                status: parsed.data.status,
+                reviewedByUserId: req.auth!.user.id,
+                reviewedAt: now,
+              }
+            : {}),
+          ...(parsed.data.kycStatus !== undefined
+            ? {
+                kycStatus: parsed.data.kycStatus,
+                kycVerifiedByUserId:
+                  parsed.data.kycStatus === 'verified' ? req.auth!.user.id : existing.kycVerifiedByUserId,
+                kycVerifiedAt:
+                  parsed.data.kycStatus === 'verified' ? now : existing.kycVerifiedAt,
+              }
+            : {}),
+          ...(parsed.data.kycDocumentType !== undefined
+            ? { kycDocumentType: parsed.data.kycDocumentType }
+            : {}),
+          ...(parsed.data.kycDocumentRef !== undefined
+            ? { kycDocumentRef: parsed.data.kycDocumentRef }
+            : {}),
+          ...(parsed.data.kycFileId !== undefined ? { kycFileId: parsed.data.kycFileId } : {}),
+          ...(parsed.data.reviewNotes !== undefined
+            ? { reviewNotes: parsed.data.reviewNotes }
+            : {}),
+          updatedAt: now,
+        }))!;
 
         if (parsed.data.kycStatus && parsed.data.kycStatus !== existing.kycStatus) {
           await tx.insert(residentLifecycleEvents).values({
@@ -655,6 +645,15 @@ admissionRouter.post(
           .where(eq(admissionApplications.id, admissionId))
           .for('update');
 
+        if (!lockedApp) {
+          return {
+            ok: false as const,
+            status: 404,
+            code: 'NOT_FOUND',
+            message: 'Admission application not found.',
+          };
+        }
+
         const [lockedBed] = await tx
           .select()
           .from(beds)
@@ -680,16 +679,29 @@ admissionRouter.post(
           .from(rooms)
           .where(eq(rooms.id, lockedBed.roomId))
           .limit(1);
-        const [building] = await tx
-          .select()
-          .from(buildings)
-          .where(eq(buildings.id, room.buildingId))
-          .limit(1);
-        const [category] = await tx
-          .select()
-          .from(accommodationCategories)
-          .where(eq(accommodationCategories.id, room.categoryId))
-          .limit(1);
+        const [building] = room
+          ? await tx
+              .select()
+              .from(buildings)
+              .where(eq(buildings.id, room.buildingId))
+              .limit(1)
+          : [];
+        const [category] = room
+          ? await tx
+              .select()
+              .from(accommodationCategories)
+              .where(eq(accommodationCategories.id, room.categoryId))
+              .limit(1)
+          : [];
+
+        if (!room || !building || !category) {
+          return {
+            ok: false as const,
+            status: 409,
+            code: 'INVALID_BED_HIERARCHY',
+            message: 'Selected bed is missing a valid room, building, or pricing category.',
+          };
+        }
 
         // Resolve or create resident user
         let [residentUser] = await tx
@@ -699,16 +711,13 @@ admissionRouter.post(
           .limit(1);
 
         if (!residentUser) {
-          [residentUser] = await tx
-            .insert(users)
-            .values({
-              uid: `pending:${crypto.randomUUID()}`,
-              email: lockedApp.applicantEmail.toLowerCase(),
-              fullName: lockedApp.applicantName,
-              phone: lockedApp.applicantPhone || null,
-              isActive: true,
-            })
-            .returning();
+          residentUser = await insertOneAndFetch(tx, users, {
+            uid: `pending:${crypto.randomUUID()}`,
+            email: lockedApp.applicantEmail.toLowerCase(),
+            fullName: lockedApp.applicantName,
+            phone: lockedApp.applicantPhone || null,
+            isActive: true,
+          });
         } else if (!residentUser.isActive) {
           return {
             ok: false as const,
@@ -732,7 +741,7 @@ admissionRouter.post(
 
         if (
           existingMembership &&
-          existingMembership.status === 'active' &&
+          existingMembership.status !== 'revoked' &&
           existingMembership.role !== 'resident'
         ) {
           return {
@@ -779,7 +788,7 @@ admissionRouter.post(
         const now = new Date();
 
         // Ensure active resident membership + branch scope
-        const [membership] = await tx
+        await tx
           .insert(organizationMemberships)
           .values({
             organizationId: lockedApp.organizationId,
@@ -788,26 +797,35 @@ admissionRouter.post(
             status: 'active',
             grantedByUserId: req.auth!.user.id,
           })
-          .onConflictDoUpdate({
-            target: [organizationMemberships.organizationId, organizationMemberships.userId],
+          .onDuplicateKeyUpdate({
             set: {
               role: 'resident',
               status: 'active',
               revokedAt: null,
               updatedAt: now,
             },
-          })
-          .returning();
+          });
+
+        const [membership] = await tx
+          .select()
+          .from(organizationMemberships)
+          .where(
+            and(
+              eq(organizationMemberships.organizationId, lockedApp.organizationId),
+              eq(organizationMemberships.userId, residentUser.id)
+            )
+          )
+          .limit(1);
 
         await tx
           .insert(membershipBranchScopes)
+          .ignore()
           .values({
             organizationId: lockedApp.organizationId,
-            membershipId: membership.id,
+            membershipId: membership!.id,
             branchId: lockedApp.branchId,
             grantedByUserId: req.auth!.user.id,
-          })
-          .onConflictDoNothing();
+          });
 
         const effectiveRent =
           lockedApp.agreedMonthlyRent && Number(lockedApp.agreedMonthlyRent) > 0
@@ -819,22 +837,19 @@ admissionRouter.post(
               );
 
         // Create locked bed allocation (unique activeBedLock + activeResidentLock)
-        const [allocation] = await tx
-          .insert(bedAllocations)
-          .values({
-            organizationId: lockedApp.organizationId,
-            branchId: lockedApp.branchId,
-            bedId: lockedBed.id,
-            roomId: lockedBed.roomId,
-            residentUserId: residentUser.id,
-            allocatedByUserId: req.auth!.user.id,
-            status: 'active',
-            activeBedLock: lockedBed.id,
-            activeResidentLock: `${lockedApp.organizationId}:${residentUser.id}`,
-            effectiveMonthlyRent: effectiveRent,
-            startedAt: now,
-          })
-          .returning();
+        const allocation = await insertOneAndFetch(tx, bedAllocations, {
+          organizationId: lockedApp.organizationId,
+          branchId: lockedApp.branchId,
+          bedId: lockedBed.id,
+          roomId: lockedBed.roomId,
+          residentUserId: residentUser.id,
+          allocatedByUserId: req.auth!.user.id,
+          status: 'active',
+          activeBedLock: lockedBed.id,
+          activeResidentLock: `${lockedApp.organizationId}:${residentUser.id}`,
+          effectiveMonthlyRent: effectiveRent,
+          startedAt: now,
+        });
 
         await tx
           .update(beds)
@@ -847,7 +862,7 @@ admissionRouter.post(
           .where(eq(beds.id, lockedBed.id));
 
         const residentCode = generateBusinessCode('RES');
-        const [profile] = await tx
+        await tx
           .insert(residentProfiles)
           .values({
             organizationId: lockedApp.organizationId,
@@ -869,8 +884,7 @@ admissionRouter.post(
             securityDepositHeld: lockedApp.securityDeposit,
             currency: lockedApp.currency,
           })
-          .onConflictDoUpdate({
-            target: [residentProfiles.organizationId, residentProfiles.userId],
+          .onDuplicateKeyUpdate({
             set: {
               branchId: lockedApp.branchId,
               admissionApplicationId: lockedApp.id,
@@ -887,13 +901,26 @@ admissionRouter.post(
               noticeDate: null,
               expectedCheckOutDate: null,
               checkedOutAt: null,
+              depositRefundedAmount: null,
+              manualDeductionAmount: null,
+              checkOutNotes: null,
               agreedMonthlyRent: effectiveRent,
               securityDepositHeld: lockedApp.securityDeposit,
               currency: lockedApp.currency,
               updatedAt: now,
             },
-          })
-          .returning();
+          });
+
+        const [profile] = await tx
+          .select()
+          .from(residentProfiles)
+          .where(
+            and(
+              eq(residentProfiles.organizationId, lockedApp.organizationId),
+              eq(residentProfiles.userId, residentUser.id)
+            )
+          )
+          .limit(1);
 
         await tx
           .update(admissionApplications)
@@ -1162,17 +1189,13 @@ admissionRouter.post(
 
       const now = new Date();
       const updated = await db.transaction(async (tx) => {
-        const [row] = await tx
-          .update(residentProfiles)
-          .set({
-            status: 'notice_period',
-            noticeDate: existing.noticeDate ?? now,
-            expectedCheckOutDate: parsed.data.expectedCheckOutDate,
-            checkOutNotes: parsed.data.notes ?? existing.checkOutNotes,
-            updatedAt: now,
-          })
-          .where(eq(residentProfiles.id, residentProfileId))
-          .returning();
+        const row = (await updateOneAndFetch(tx, residentProfiles, residentProfileId, {
+          status: 'notice_period',
+          noticeDate: existing.noticeDate ?? now,
+          expectedCheckOutDate: parsed.data.expectedCheckOutDate,
+          checkOutNotes: parsed.data.notes ?? existing.checkOutNotes,
+          updatedAt: now,
+        }))!;
 
         await tx.insert(residentLifecycleEvents).values({
           organizationId: existing.organizationId,
@@ -1398,22 +1421,19 @@ admissionRouter.post(
           .where(eq(beds.id, sourceBed.id));
 
         // 2. Allocate target bed atomically
-        const [newAlloc] = await tx
-          .insert(bedAllocations)
-          .values({
-            organizationId: lockedProfile.organizationId,
-            branchId: targetBed.branchId,
-            bedId: targetBed.id,
-            roomId: targetBed.roomId,
-            residentUserId: lockedProfile.userId,
-            allocatedByUserId: req.auth!.user.id,
-            status: 'active',
-            activeBedLock: targetBed.id,
-            activeResidentLock: `${lockedProfile.organizationId}:${lockedProfile.userId}`,
-            effectiveMonthlyRent: newRent,
-            startedAt: now,
-          })
-          .returning();
+        const newAlloc = await insertOneAndFetch(tx, bedAllocations, {
+          organizationId: lockedProfile.organizationId,
+          branchId: targetBed.branchId,
+          bedId: targetBed.id,
+          roomId: targetBed.roomId,
+          residentUserId: lockedProfile.userId,
+          allocatedByUserId: req.auth!.user.id,
+          status: 'active',
+          activeBedLock: targetBed.id,
+          activeResidentLock: `${lockedProfile.organizationId}:${lockedProfile.userId}`,
+          effectiveMonthlyRent: newRent,
+          startedAt: now,
+        });
 
         await tx
           .update(beds)
@@ -1426,15 +1446,11 @@ admissionRouter.post(
           .where(eq(beds.id, targetBed.id));
 
         // 3. Update resident profile & branch scope if transferred across branches
-        const [updatedProfile] = await tx
-          .update(residentProfiles)
-          .set({
-            branchId: targetBed.branchId,
-            agreedMonthlyRent: newRent,
-            updatedAt: now,
-          })
-          .where(eq(residentProfiles.id, lockedProfile.id))
-          .returning();
+        const updatedProfile = (await updateOneAndFetch(tx, residentProfiles, lockedProfile.id, {
+          branchId: targetBed.branchId,
+          agreedMonthlyRent: newRent,
+          updatedAt: now,
+        }))!;
 
         if (targetBed.branchId !== sourceBed.branchId) {
           const [membership] = await tx
@@ -1626,18 +1642,14 @@ admissionRouter.post(
             .where(eq(beds.id, activeAlloc.bedId));
         }
 
-        const [updatedProfile] = await tx
-          .update(residentProfiles)
-          .set({
-            status: 'checked_out',
-            checkedOutAt: now,
-            manualDeductionAmount: settlement.manualDeduction!,
-            depositRefundedAmount: settlement.refundAmount!,
-            checkOutNotes: parsed.data.checkOutNotes,
-            updatedAt: now,
-          })
-          .where(eq(residentProfiles.id, lockedProfile.id))
-          .returning();
+        const updatedProfile = (await updateOneAndFetch(tx, residentProfiles, lockedProfile.id, {
+          status: 'checked_out',
+          checkedOutAt: now,
+          manualDeductionAmount: settlement.manualDeduction!,
+          depositRefundedAmount: settlement.refundAmount!,
+          checkOutNotes: parsed.data.checkOutNotes,
+          updatedAt: now,
+        }))!;
 
         if (lockedProfile.admissionApplicationId) {
           await tx
@@ -1843,16 +1855,13 @@ admissionRouter.post(
           .limit(1);
 
         if (!guardianUser) {
-          [guardianUser] = await tx
-            .insert(users)
-            .values({
-              uid: `pending:${crypto.randomUUID()}`,
-              email: parsed.data.guardianEmail,
-              fullName: parsed.data.guardianName,
-              phone: parsed.data.guardianPhone || null,
-              isActive: true,
-            })
-            .returning();
+          guardianUser = await insertOneAndFetch(tx, users, {
+            uid: `pending:${crypto.randomUUID()}`,
+            email: parsed.data.guardianEmail,
+            fullName: parsed.data.guardianName,
+            phone: parsed.data.guardianPhone || null,
+            isActive: true,
+          });
         }
 
         if (guardianUser.id === residentProfile.userId) {
@@ -1889,7 +1898,7 @@ admissionRouter.post(
         }
 
         const now = new Date();
-        const [membership] = await tx
+        await tx
           .insert(organizationMemberships)
           .values({
             organizationId: orgId,
@@ -1898,28 +1907,37 @@ admissionRouter.post(
             status: 'active',
             grantedByUserId: req.auth!.user.id,
           })
-          .onConflictDoUpdate({
-            target: [organizationMemberships.organizationId, organizationMemberships.userId],
+          .onDuplicateKeyUpdate({
             set: {
               role: 'guardian',
               status: 'active',
               revokedAt: null,
               updatedAt: now,
             },
-          })
-          .returning();
+          });
+
+        const [membership] = await tx
+          .select()
+          .from(organizationMemberships)
+          .where(
+            and(
+              eq(organizationMemberships.organizationId, orgId),
+              eq(organizationMemberships.userId, guardianUser.id)
+            )
+          )
+          .limit(1);
 
         await tx
           .insert(membershipBranchScopes)
+          .ignore()
           .values({
             organizationId: orgId,
-            membershipId: membership.id,
+            membershipId: membership!.id,
             branchId: residentProfile.branchId,
             grantedByUserId: req.auth!.user.id,
-          })
-          .onConflictDoNothing();
+          });
 
-        const [link] = await tx
+        await tx
           .insert(residentGuardianLinks)
           .values({
             organizationId: orgId,
@@ -1932,12 +1950,7 @@ admissionRouter.post(
             linkedByUserId: req.auth!.user.id,
             notes: parsed.data.notes || null,
           })
-          .onConflictDoUpdate({
-            target: [
-              residentGuardianLinks.organizationId,
-              residentGuardianLinks.residentUserId,
-              residentGuardianLinks.guardianUserId,
-            ],
+          .onDuplicateKeyUpdate({
             set: {
               branchId: residentProfile.branchId,
               relationshipType: parsed.data.relationshipType,
@@ -1948,8 +1961,19 @@ admissionRouter.post(
               notes: parsed.data.notes || null,
               updatedAt: now,
             },
-          })
-          .returning();
+          });
+
+        const [link] = await tx
+          .select()
+          .from(residentGuardianLinks)
+          .where(
+            and(
+              eq(residentGuardianLinks.organizationId, orgId),
+              eq(residentGuardianLinks.residentUserId, residentProfile.userId),
+              eq(residentGuardianLinks.guardianUserId, guardianUser.id)
+            )
+          )
+          .limit(1);
 
         await tx.insert(residentLifecycleEvents).values({
           organizationId: orgId,

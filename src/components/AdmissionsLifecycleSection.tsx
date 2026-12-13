@@ -664,6 +664,7 @@ export function AdmissionsLifecycleSection({
             <button
               type="button"
               onClick={() => {
+                setErrorMsg(null);
                 setAdmBranchId(activeBranches[0]?.id ?? '');
                 setNewAdmissionOpen(true);
               }}
@@ -678,6 +679,7 @@ export function AdmissionsLifecycleSection({
             <button
               type="button"
               onClick={() => {
+                setErrorMsg(null);
                 setGuardianResidentProfileId(residents[0]?.id ?? '');
                 setLinkGuardianOpen(true);
               }}
@@ -844,6 +846,7 @@ export function AdmissionsLifecycleSection({
                                   const branchBeds = availableBeds.filter(
                                     (b) => b.branchId === app.branchId
                                   );
+                                  setErrorMsg(null);
                                   setCheckInTarget(app);
                                   setCheckInBedId(branchBeds[0]?.bedId ?? '');
                                   setCheckInOverrideKyc(false);
@@ -960,6 +963,7 @@ export function AdmissionsLifecycleSection({
                                   <button
                                     type="button"
                                     onClick={() => {
+                                      setErrorMsg(null);
                                       setTransferTarget(res);
                                       const nextBed = availableBeds.find(
                                         (b) => b.bedId !== res.activeBed?.bedId
@@ -977,6 +981,7 @@ export function AdmissionsLifecycleSection({
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    setErrorMsg(null);
                                     setNoticeTarget(res);
                                     setNoticeExpectedDate(
                                       res.expectedCheckOutDate ||
@@ -994,6 +999,7 @@ export function AdmissionsLifecycleSection({
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    setErrorMsg(null);
                                     setCheckOutTarget(res);
                                     setCheckOutDeduction('0.00');
                                     setCheckOutBedStatus('available');
@@ -1161,6 +1167,11 @@ export function AdmissionsLifecycleSection({
               </button>
             </div>
             <form onSubmit={handleCreateAdmission} className="p-6 space-y-4">
+              {errorMsg && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                  {errorMsg}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Branch</label>
@@ -1442,6 +1453,11 @@ export function AdmissionsLifecycleSection({
               </button>
             </div>
             <form onSubmit={handleConfirmCheckIn} className="p-6 space-y-4">
+              {errorMsg && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                  {errorMsg}
+                </div>
+              )}
               <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1">
                 <div className="font-semibold text-slate-900">
                   {checkInTarget.applicantName} ({checkInTarget.applicationCode})
@@ -1555,6 +1571,11 @@ export function AdmissionsLifecycleSection({
               </button>
             </div>
             <form onSubmit={handleConfirmTransfer} className="p-6 space-y-4">
+              {errorMsg && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                  {errorMsg}
+                </div>
+              )}
               <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1">
                 <div className="font-semibold text-slate-900">
                   {transferTarget.fullName} ({transferTarget.residentCode})
@@ -1654,6 +1675,11 @@ export function AdmissionsLifecycleSection({
               </button>
             </div>
             <form onSubmit={handleConfirmNotice} className="p-6 space-y-4">
+              {errorMsg && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                  {errorMsg}
+                </div>
+              )}
               <p className="text-xs text-slate-600">
                 Recording notice for{' '}
                 <strong className="text-slate-900">{noticeTarget.fullName}</strong> (
@@ -1718,6 +1744,11 @@ export function AdmissionsLifecycleSection({
               </button>
             </div>
             <form onSubmit={handleConfirmCheckOut} className="p-6 space-y-4">
+              {errorMsg && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                  {errorMsg}
+                </div>
+              )}
               <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1">
                 <div className="font-semibold text-slate-900">
                   {checkOutTarget.fullName} ({checkOutTarget.residentCode})
@@ -1826,6 +1857,11 @@ export function AdmissionsLifecycleSection({
               </button>
             </div>
             <form onSubmit={handleCreateGuardianLink} className="p-6 space-y-4">
+              {errorMsg && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                  {errorMsg}
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Resident</label>
                 {residents.length === 0 ? (

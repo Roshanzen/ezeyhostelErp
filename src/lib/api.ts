@@ -1264,3 +1264,25 @@ export interface ResidentPortalResponse {
   } | null;
 }
 
+export interface PaymentProofRecord {
+  id: string;
+  organizationId: string;
+  branchId: string;
+  branchName: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  residentUserId: string;
+  residentName: string;
+  submittedByUserId: string;
+  payerLabel: string;
+  referenceId: string;
+  amount: string;
+  currency: string;
+  secureFileId: string | null;
+  status: 'pending_verification' | 'approved' | 'rejected';
+  rejectionReason: string | null;
+  reviewedAt: string | null;
+  paymentId: string | null;
+  createdAt: string;
+}
+

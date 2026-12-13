@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
+import { insertOneAndFetch, isDuplicateKeyError } from '../db/mysqlHelpers.ts';
 import {
   accommodationCategories,
   admissionApplications,
@@ -430,22 +431,16 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
 
         try {
           await db.transaction(async (tx) => {
-            const [tOrg1] = await tx
-              .insert(organizations)
-              .values({
-                name: `Verify Tenant A ${suffix}`,
-                slug: `verify-a-${suffix}`,
-                timezone: 'Asia/Kathmandu',
-              })
-              .returning();
-            const [tOrg2] = await tx
-              .insert(organizations)
-              .values({
-                name: `Verify Tenant B ${suffix}`,
-                slug: `verify-b-${suffix}`,
-                timezone: 'Asia/Kathmandu',
-              })
-              .returning();
+            const tOrg1 = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Tenant A ${suffix}`,
+              slug: `verify-a-${suffix}`,
+              timezone: 'Asia/Kathmandu',
+            });
+            const tOrg2 = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Tenant B ${suffix}`,
+              slug: `verify-b-${suffix}`,
+              timezone: 'Asia/Kathmandu',
+            });
 
             // Both tenants can independently use branch code 'MAIN-01' without collision
             await tx.insert(branches).values([
@@ -541,80 +536,61 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
 
         try {
           await db.transaction(async (tx) => {
-            const [org] = await tx
-              .insert(organizations)
-              .values({ name: `Verify Hostel ${suffix}`, slug: `verify-h-${suffix}` })
-              .returning();
-            const [branch] = await tx
-              .insert(branches)
-              .values({ organizationId: org.id, name: 'Wing 1', code: 'W1' })
-              .returning();
-            const [cat] = await tx
-              .insert(accommodationCategories)
-              .values({
-                organizationId: org.id,
-                name: 'Double Room',
-                code: 'DBL',
-                defaultCapacity: 2,
-                monthlyRent: '12500.00',
-              })
-              .returning();
-            const [bldg] = await tx
-              .insert(buildings)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                name: 'Block A',
-                code: 'BLK-A',
-                totalFloors: 1,
-              })
-              .returning();
-            const [fl] = await tx
-              .insert(floors)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                buildingId: bldg.id,
-                floorNumber: 1,
-                label: 'Floor 1',
-              })
-              .returning();
-            const [rm] = await tx
-              .insert(rooms)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                buildingId: bldg.id,
-                floorId: fl.id,
-                categoryId: cat.id,
-                roomNumber: '101',
-                capacity: 2,
-              })
-              .returning();
-            const [bed] = await tx
-              .insert(beds)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                roomId: rm.id,
-                bedCode: 'B1',
-              })
-              .returning();
-            const [u1, u2] = await tx
-              .insert(users)
-              .values([
-                {
-                  uid: `verify-u1-${suffix}`,
-                  email: `u1-${suffix}@verify.local`,
-                  fullName: 'Resident One',
-                },
-                {
-                  uid: `verify-u2-${suffix}`,
-                  email: `u2-${suffix}@verify.local`,
-                  fullName: 'Resident Two',
-                },
-              ])
-              .returning();
+            const org = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Hostel ${suffix}`,
+              slug: `verify-h-${suffix}`,
+            });
+            const branch = await insertOneAndFetch(tx, branches, {
+              organizationId: org.id,
+              name: 'Wing 1',
+              code: 'W1',
+            });
+            const cat = await insertOneAndFetch(tx, accommodationCategories, {
+              organizationId: org.id,
+              name: 'Double Room',
+              code: 'DBL',
+              defaultCapacity: 2,
+              monthlyRent: '12500.00',
+            });
+            const bldg = await insertOneAndFetch(tx, buildings, {
+              organizationId: org.id,
+              branchId: branch.id,
+              name: 'Block A',
+              code: 'BLK-A',
+              totalFloors: 1,
+            });
+            const fl = await insertOneAndFetch(tx, floors, {
+              organizationId: org.id,
+              branchId: branch.id,
+              buildingId: bldg.id,
+              floorNumber: 1,
+              label: 'Floor 1',
+            });
+            const rm = await insertOneAndFetch(tx, rooms, {
+              organizationId: org.id,
+              branchId: branch.id,
+              buildingId: bldg.id,
+              floorId: fl.id,
+              categoryId: cat.id,
+              roomNumber: '101',
+              capacity: 2,
+            });
+            const bed = await insertOneAndFetch(tx, beds, {
+              organizationId: org.id,
+              branchId: branch.id,
+              roomId: rm.id,
+              bedCode: 'B1',
+            });
+            const u1 = await insertOneAndFetch(tx, users, {
+              uid: `verify-u1-${suffix}`,
+              email: `u1-${suffix}@verify.local`,
+              fullName: 'Resident One',
+            });
+            const u2 = await insertOneAndFetch(tx, users, {
+              uid: `verify-u2-${suffix}`,
+              email: `u2-${suffix}@verify.local`,
+              fullName: 'Resident Two',
+            });
 
             await tx.insert(bedAllocations).values({
               organizationId: org.id,
@@ -644,10 +620,7 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
                 });
               });
             } catch (dbErr: unknown) {
-              const code =
-                (dbErr as { code?: string; cause?: { code?: string } })?.code ||
-                (dbErr as { cause?: { code?: string } })?.cause?.code;
-              if (code === '23505') {
+              if (isDuplicateKeyError(dbErr)) {
                 doubleBookingBlocked = true;
               }
             }
@@ -663,7 +636,7 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
         return {
           passed: doubleBookingBlocked,
           detail: doubleBookingBlocked
-            ? 'PostgreSQL rejected concurrent second active allocation on the same bed with unique constraint 23505; verification transaction rolled back cleanly.'
+            ? 'MySQL InnoDB rejected concurrent second active allocation on the same bed with unique duplicate-key constraint; verification transaction rolled back cleanly.'
             : 'Database unique active bed lock did not reject duplicate active allocation.',
         };
       }
@@ -759,76 +732,63 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
 
         try {
           await db.transaction(async (tx) => {
-            const [org] = await tx
-              .insert(organizations)
-              .values({ name: `Verify Adm ${suffix}`, slug: `verify-adm-${suffix}` })
-              .returning();
-            const [branch] = await tx
-              .insert(branches)
-              .values({ organizationId: org.id, name: 'Admissions Wing', code: 'ADM1' })
-              .returning();
-            const [resident, guardian] = await tx
-              .insert(users)
-              .values([
-                {
-                  uid: `verify-res-${suffix}`,
-                  email: `res-${suffix}@verify.local`,
-                  fullName: 'Verify Resident',
-                },
-                {
-                  uid: `verify-grd-${suffix}`,
-                  email: `grd-${suffix}@verify.local`,
-                  fullName: 'Verify Guardian',
-                },
-              ])
-              .returning();
+            const org = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Adm ${suffix}`,
+              slug: `verify-adm-${suffix}`,
+            });
+            const branch = await insertOneAndFetch(tx, branches, {
+              organizationId: org.id,
+              name: 'Admissions Wing',
+              code: 'ADM1',
+            });
+            const resident = await insertOneAndFetch(tx, users, {
+              uid: `verify-res-${suffix}`,
+              email: `res-${suffix}@verify.local`,
+              fullName: 'Verify Resident',
+            });
+            const guardian = await insertOneAndFetch(tx, users, {
+              uid: `verify-grd-${suffix}`,
+              email: `grd-${suffix}@verify.local`,
+              fullName: 'Verify Guardian',
+            });
 
-            const [app] = await tx
-              .insert(admissionApplications)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                applicationCode: `ADM-${suffix}`,
-                applicantUserId: resident.id,
-                applicantName: resident.fullName,
-                applicantEmail: resident.email,
-                emergencyContactName: guardian.fullName,
-                emergencyContactPhone: '9800000000',
-                plannedMoveInDate: '2026-12-10',
-                agreedMonthlyRent: '14500.00',
-                securityDeposit: '10000.00',
-                status: 'approved',
-                kycStatus: 'verified',
-              })
-              .returning();
+            const app = await insertOneAndFetch(tx, admissionApplications, {
+              organizationId: org.id,
+              branchId: branch.id,
+              applicationCode: `ADM-${suffix}`,
+              applicantUserId: resident.id,
+              applicantName: resident.fullName,
+              applicantEmail: resident.email,
+              emergencyContactName: guardian.fullName,
+              emergencyContactPhone: '9800000000',
+              plannedMoveInDate: '2026-12-10',
+              agreedMonthlyRent: '14500.00',
+              securityDeposit: '10000.00',
+              status: 'approved',
+              kycStatus: 'verified',
+            });
 
-            const [profile] = await tx
-              .insert(residentProfiles)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                userId: resident.id,
-                residentCode: `RES-${suffix}`,
-                admissionApplicationId: app.id,
-                status: 'active',
-                emergencyContactName: guardian.fullName,
-                emergencyContactPhone: '9800000000',
-                agreedMonthlyRent: '14500.00',
-                securityDepositHeld: '10000.00',
-              })
-              .returning();
+            const profile = await insertOneAndFetch(tx, residentProfiles, {
+              organizationId: org.id,
+              branchId: branch.id,
+              userId: resident.id,
+              residentCode: `RES-${suffix}`,
+              admissionApplicationId: app.id,
+              status: 'active',
+              emergencyContactName: guardian.fullName,
+              emergencyContactPhone: '9800000000',
+              agreedMonthlyRent: '14500.00',
+              securityDepositHeld: '10000.00',
+            });
 
-            const [link] = await tx
-              .insert(residentGuardianLinks)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                residentUserId: resident.id,
-                guardianUserId: guardian.id,
-                relationshipType: 'Father',
-                status: 'active',
-              })
-              .returning();
+            const link = await insertOneAndFetch(tx, residentGuardianLinks, {
+              organizationId: org.id,
+              branchId: branch.id,
+              residentUserId: resident.id,
+              guardianUserId: guardian.id,
+              relationshipType: 'Father',
+              status: 'active',
+            });
 
             verified = Boolean(app.id && profile.id && link.id);
             throw new Error('__ROLLBACK_VERIFICATION_TX__');
@@ -930,36 +890,31 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
 
         try {
           await db.transaction(async (tx) => {
-            const [org] = await tx
-              .insert(organizations)
-              .values({ name: `Verify Fin ${suffix}`, slug: `verify-fin-${suffix}` })
-              .returning();
-            const [branch] = await tx
-              .insert(branches)
-              .values({ organizationId: org.id, name: 'Finance Wing', code: 'FIN1' })
-              .returning();
-            const [resUser] = await tx
-              .insert(users)
-              .values({
-                uid: `verify-fin-u-${suffix}`,
-                email: `fin-${suffix}@verify.local`,
-                fullName: 'Finance Resident',
-              })
-              .returning();
-            const [profile] = await tx
-              .insert(residentProfiles)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                userId: resUser.id,
-                residentCode: `RES-F-${suffix}`,
-                status: 'active',
-                emergencyContactName: 'Guardian Contact',
-                emergencyContactPhone: '9800000000',
-                agreedMonthlyRent: '15000.00',
-                securityDepositHeld: '10000.00',
-              })
-              .returning();
+            const org = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Fin ${suffix}`,
+              slug: `verify-fin-${suffix}`,
+            });
+            const branch = await insertOneAndFetch(tx, branches, {
+              organizationId: org.id,
+              name: 'Finance Wing',
+              code: 'FIN1',
+            });
+            const resUser = await insertOneAndFetch(tx, users, {
+              uid: `verify-fin-u-${suffix}`,
+              email: `fin-${suffix}@verify.local`,
+              fullName: 'Finance Resident',
+            });
+            const profile = await insertOneAndFetch(tx, residentProfiles, {
+              organizationId: org.id,
+              branchId: branch.id,
+              userId: resUser.id,
+              residentCode: `RES-F-${suffix}`,
+              status: 'active',
+              emergencyContactName: 'Guardian Contact',
+              emergencyContactPhone: '9800000000',
+              agreedMonthlyRent: '15000.00',
+              securityDepositHeld: '10000.00',
+            });
 
             const lockKey = buildMonthlyRentLock(org.id, resUser.id, '2026-12');
             await tx.insert(invoices).values({
@@ -998,10 +953,7 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
                 });
               });
             } catch (dbErr: unknown) {
-              const code =
-                (dbErr as { code?: string; cause?: { code?: string } })?.code ||
-                (dbErr as { cause?: { code?: string } })?.cause?.code;
-              if (code === '23505') {
+              if (isDuplicateKeyError(dbErr)) {
                 duplicateBlocked = true;
               }
             }
@@ -1017,7 +969,7 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
         return {
           passed: duplicateBlocked,
           detail: duplicateBlocked
-            ? 'PostgreSQL rejected duplicate monthly rent invoice for the same resident and billing month with unique constraint 23505; transaction rolled back cleanly.'
+            ? 'MySQL InnoDB rejected duplicate monthly rent invoice for the same resident and billing month; transaction rolled back cleanly.'
             : 'Monthly rent idempotency lock did not reject duplicate billing.',
         };
       }
@@ -1170,36 +1122,31 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
 
         try {
           await db.transaction(async (tx) => {
-            const [org] = await tx
-              .insert(organizations)
-              .values({ name: `Verify Kit ${suffix}`, slug: `verify-kit-${suffix}` })
-              .returning();
-            const [branch] = await tx
-              .insert(branches)
-              .values({ organizationId: org.id, name: 'Kitchen Wing', code: 'KIT1' })
-              .returning();
-            const [resUser] = await tx
-              .insert(users)
-              .values({
-                uid: `verify-kit-u-${suffix}`,
-                email: `kit-${suffix}@verify.local`,
-                fullName: 'Kitchen Resident',
-              })
-              .returning();
-            const [profile] = await tx
-              .insert(residentProfiles)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                userId: resUser.id,
-                residentCode: `RES-K-${suffix}`,
-                status: 'active',
-                emergencyContactName: 'Contact',
-                emergencyContactPhone: '9800000000',
-                agreedMonthlyRent: '14000.00',
-                securityDepositHeld: '10000.00',
-              })
-              .returning();
+            const org = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Kit ${suffix}`,
+              slug: `verify-kit-${suffix}`,
+            });
+            const branch = await insertOneAndFetch(tx, branches, {
+              organizationId: org.id,
+              name: 'Kitchen Wing',
+              code: 'KIT1',
+            });
+            const resUser = await insertOneAndFetch(tx, users, {
+              uid: `verify-kit-u-${suffix}`,
+              email: `kit-${suffix}@verify.local`,
+              fullName: 'Kitchen Resident',
+            });
+            const profile = await insertOneAndFetch(tx, residentProfiles, {
+              organizationId: org.id,
+              branchId: branch.id,
+              userId: resUser.id,
+              residentCode: `RES-K-${suffix}`,
+              status: 'active',
+              emergencyContactName: 'Contact',
+              emergencyContactPhone: '9800000000',
+              agreedMonthlyRent: '14000.00',
+              securityDepositHeld: '10000.00',
+            });
 
             await tx.insert(mealSchedules).values({
               organizationId: org.id,
@@ -1231,10 +1178,7 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
                 });
               });
             } catch (dbErr: unknown) {
-              const code =
-                (dbErr as { code?: string; cause?: { code?: string } })?.code ||
-                (dbErr as { cause?: { code?: string } })?.cause?.code;
-              if (code === '23505') {
+              if (isDuplicateKeyError(dbErr)) {
                 duplicateMenuBlocked = true;
               }
             }
@@ -1257,32 +1201,26 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
               decision: 'opted_in',
             });
 
-            const [stockItem] = await tx
-              .insert(kitchenStockItems)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                itemCode: `RICE-${suffix}`,
-                name: 'Basmati Rice',
-                category: 'grains_pulses',
-                unit: 'kg',
-                quantityOnHand: '50.000',
-                reorderLevel: '10.000',
-              })
-              .returning();
+            const stockItem = await insertOneAndFetch(tx, kitchenStockItems, {
+              organizationId: org.id,
+              branchId: branch.id,
+              itemCode: `RICE-${suffix}`,
+              name: 'Basmati Rice',
+              category: 'grains_pulses',
+              unit: 'kg',
+              quantityOnHand: '50.000',
+              reorderLevel: '10.000',
+            });
 
-            const [mov] = await tx
-              .insert(kitchenStockMovements)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                stockItemId: stockItem.id,
-                movementType: 'manual_consumption_out',
-                quantityDelta: '-8.500',
-                balanceAfter: '41.500',
-                reason: 'Daily lunch cook batch',
-              })
-              .returning();
+            const mov = await insertOneAndFetch(tx, kitchenStockMovements, {
+              organizationId: org.id,
+              branchId: branch.id,
+              stockItemId: stockItem.id,
+              movementType: 'manual_consumption_out',
+              quantityDelta: '-8.500',
+              balanceAfter: '41.500',
+              reason: 'Daily lunch cook batch',
+            });
 
             stockTrailCreated = Boolean(mov.id && mov.balanceAfter === '41.500');
             throw new Error('__ROLLBACK_VERIFICATION_TX__');
@@ -1429,36 +1367,31 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
 
         try {
           await db.transaction(async (tx) => {
-            const [org] = await tx
-              .insert(organizations)
-              .values({ name: `Verify Att ${suffix}`, slug: `verify-att-${suffix}` })
-              .returning();
-            const [branch] = await tx
-              .insert(branches)
-              .values({ organizationId: org.id, name: 'Hostel Wing', code: 'ATT1' })
-              .returning();
-            const [resUser] = await tx
-              .insert(users)
-              .values({
-                uid: `verify-att-u-${suffix}`,
-                email: `att-${suffix}@verify.local`,
-                fullName: 'Attendance Resident',
-              })
-              .returning();
-            const [profile] = await tx
-              .insert(residentProfiles)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                userId: resUser.id,
-                residentCode: `RES-A-${suffix}`,
-                status: 'active',
-                emergencyContactName: 'Contact',
-                emergencyContactPhone: '9800000000',
-                agreedMonthlyRent: '14000.00',
-                securityDepositHeld: '10000.00',
-              })
-              .returning();
+            const org = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Att ${suffix}`,
+              slug: `verify-att-${suffix}`,
+            });
+            const branch = await insertOneAndFetch(tx, branches, {
+              organizationId: org.id,
+              name: 'Hostel Wing',
+              code: 'ATT1',
+            });
+            const resUser = await insertOneAndFetch(tx, users, {
+              uid: `verify-att-u-${suffix}`,
+              email: `att-${suffix}@verify.local`,
+              fullName: 'Attendance Resident',
+            });
+            const profile = await insertOneAndFetch(tx, residentProfiles, {
+              organizationId: org.id,
+              branchId: branch.id,
+              userId: resUser.id,
+              residentCode: `RES-A-${suffix}`,
+              status: 'active',
+              emergencyContactName: 'Contact',
+              emergencyContactPhone: '9800000000',
+              agreedMonthlyRent: '14000.00',
+              securityDepositHeld: '10000.00',
+            });
 
             await tx.insert(attendanceRecords).values({
               organizationId: org.id,
@@ -1484,45 +1417,36 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
                 });
               });
             } catch (dbErr: unknown) {
-              const code =
-                (dbErr as { code?: string; cause?: { code?: string } })?.code ||
-                (dbErr as { cause?: { code?: string } })?.cause?.code;
-              if (code === '23505') {
+              if (isDuplicateKeyError(dbErr)) {
                 duplicateAttendanceBlocked = true;
               }
             }
 
-            const [leave] = await tx
-              .insert(residentLeaveRequests)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                residentProfileId: profile.id,
-                residentUserId: resUser.id,
-                leaveCode: `LV-${suffix}`,
-                leaveType: 'home_visit',
-                startDate: '2026-12-04',
-                endDate: '2026-12-06',
-                destination: 'Pokhara',
-                reason: 'Family event',
-                status: 'approved',
-              })
-              .returning();
+            const leave = await insertOneAndFetch(tx, residentLeaveRequests, {
+              organizationId: org.id,
+              branchId: branch.id,
+              residentProfileId: profile.id,
+              residentUserId: resUser.id,
+              leaveCode: `LV-${suffix}`,
+              leaveType: 'home_visit',
+              startDate: '2026-12-04',
+              endDate: '2026-12-06',
+              destination: 'Pokhara',
+              reason: 'Family event',
+              status: 'approved',
+            });
 
-            const [mov] = await tx
-              .insert(residentMovementLogs)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                residentProfileId: profile.id,
-                residentUserId: resUser.id,
-                leaveRequestId: leave.id,
-                destination: 'Pokhara',
-                purpose: 'Approved home visit',
-                status: 'out',
-                expectedReturnAt: new Date('2026-12-06T19:00:00Z'),
-              })
-              .returning();
+            const mov = await insertOneAndFetch(tx, residentMovementLogs, {
+              organizationId: org.id,
+              branchId: branch.id,
+              residentProfileId: profile.id,
+              residentUserId: resUser.id,
+              leaveRequestId: leave.id,
+              destination: 'Pokhara',
+              purpose: 'Approved home visit',
+              status: 'out',
+              expectedReturnAt: new Date('2026-12-06T19:00:00Z'),
+            });
 
             movementLinkedToLeave = Boolean(mov.id && mov.leaveRequestId === leave.id);
             throw new Error('__ROLLBACK_VERIFICATION_TX__');
@@ -1666,27 +1590,25 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
 
         try {
           await db.transaction(async (tx) => {
-            const [org] = await tx
-              .insert(organizations)
-              .values({ name: `Verify Ops ${suffix}`, slug: `verify-ops-${suffix}` })
-              .returning();
-            const [branch] = await tx
-              .insert(branches)
-              .values({ organizationId: org.id, name: 'Ops Wing', code: 'OPS1' })
-              .returning();
+            const org = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Ops ${suffix}`,
+              slug: `verify-ops-${suffix}`,
+            });
+            const branch = await insertOneAndFetch(tx, branches, {
+              organizationId: org.id,
+              name: 'Ops Wing',
+              code: 'OPS1',
+            });
 
-            const [notice] = await tx
-              .insert(hostelNotices)
-              .values({
-                organizationId: org.id,
-                branchId: branch.id,
-                title: 'Water Tank Inspection Notice',
-                content: 'Supply pause between 14:00 and 15:00.',
-                audience: 'all_branch_members',
-                priority: 'important',
-                isPinned: true,
-              })
-              .returning();
+            const notice = await insertOneAndFetch(tx, hostelNotices, {
+              organizationId: org.id,
+              branchId: branch.id,
+              title: 'Water Tank Inspection Notice',
+              content: 'Supply pause between 14:00 and 15:00.',
+              audience: 'all_branch_members',
+              priority: 'important',
+              isPinned: true,
+            });
 
             noticeCreated = Boolean(notice.id && notice.isPinned);
 
@@ -1719,10 +1641,7 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
                 });
               });
             } catch (dbErr: unknown) {
-              const pgCode =
-                (dbErr as { code?: string; cause?: { code?: string } })?.code ||
-                (dbErr as { cause?: { code?: string } })?.cause?.code;
-              if (pgCode === '23505') {
+              if (isDuplicateKeyError(dbErr)) {
                 duplicateWorkOrderBlocked = true;
               }
             }
@@ -1792,34 +1711,31 @@ export async function executePhase1SecuritySuite(): Promise<Phase1VerificationRe
         let scopeUpdatedInTx = false;
         try {
           await db.transaction(async (tx) => {
-            const [org] = await tx
-              .insert(organizations)
-              .values({ name: `Verify Gov ${suffix}`, slug: `verify-gov-${suffix}` })
-              .returning();
-            const [b1, b2] = await tx
-              .insert(branches)
-              .values([
-                { organizationId: org.id, name: 'Wing One', code: 'G1' },
-                { organizationId: org.id, name: 'Wing Two', code: 'G2' },
-              ])
-              .returning();
-            const [u] = await tx
-              .insert(users)
-              .values({
-                uid: `verify-gov-u-${suffix}`,
-                email: `gov-${suffix}@verify.local`,
-                fullName: 'Gov Staff',
-              })
-              .returning();
-            const [mem] = await tx
-              .insert(organizationMemberships)
-              .values({
-                organizationId: org.id,
-                userId: u.id,
-                role: 'warden',
-                status: 'active',
-              })
-              .returning();
+            const org = await insertOneAndFetch(tx, organizations, {
+              name: `Verify Gov ${suffix}`,
+              slug: `verify-gov-${suffix}`,
+            });
+            const b1 = await insertOneAndFetch(tx, branches, {
+              organizationId: org.id,
+              name: 'Wing One',
+              code: 'G1',
+            });
+            const b2 = await insertOneAndFetch(tx, branches, {
+              organizationId: org.id,
+              name: 'Wing Two',
+              code: 'G2',
+            });
+            const u = await insertOneAndFetch(tx, users, {
+              uid: `verify-gov-u-${suffix}`,
+              email: `gov-${suffix}@verify.local`,
+              fullName: 'Gov Staff',
+            });
+            const mem = await insertOneAndFetch(tx, organizationMemberships, {
+              organizationId: org.id,
+              userId: u.id,
+              role: 'warden',
+              status: 'active',
+            });
             await tx.insert(membershipBranchScopes).values({
               organizationId: org.id,
               membershipId: mem.id,

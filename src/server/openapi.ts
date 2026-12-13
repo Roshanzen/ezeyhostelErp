@@ -704,5 +704,123 @@ export const OPENAPI_V1_SPEC = {
         responses: { '200': { description: 'RFC-4180 formula-safe CSV stream' }, '403': { description: 'Export permission denied' } },
       },
     },
+    '/organizations/{orgId}/payment-proofs': {
+      get: {
+        tags: ['Financial Operations'],
+        summary: 'List bank payment proof submissions (self-scoped for Residents, linked for Guardians, branch-scoped for Staff)',
+        responses: { '200': { description: 'Payment proof submissions' } },
+      },
+    },
+    '/organizations/{orgId}/invoices/{invoiceId}/bank-proofs': {
+      post: {
+        tags: ['Financial Operations'],
+        summary: 'Submit bank transfer proof image stored in Private Vault with pending_verification status',
+        responses: { '201': { description: 'Payment proof submitted' }, '403': { description: 'Self or linked resident check failed' } },
+      },
+    },
+    '/organizations/{orgId}/payment-proofs/{proofId}/decision': {
+      post: {
+        tags: ['Financial Operations'],
+        summary: 'Approve (recording transaction-safe payment) or reject a pending bank payment proof',
+        responses: { '200': { description: 'Payment proof decision applied' }, '409': { description: 'Already reviewed or invalid amount' } },
+      },
+    },
+    '/organizations/{orgId}/invoices/{invoiceId}/receipt.pdf': {
+      get: {
+        tags: ['Financial Operations'],
+        summary: 'Download PDF receipt and itemized fee statement for an authorized invoice',
+        responses: { '200': { description: 'application/pdf binary stream' } },
+      },
+    },
+    '/organizations/{orgId}/payments/dynamic-qr': {
+      post: {
+        tags: ['Financial Operations'],
+        summary: 'Generate gateway-signed dynamic QR payload (returns 501 when merchant gateway credentials are not configured)',
+        responses: { '501': { description: 'Payment gateway not configured' } },
+      },
+    },
+    '/organizations/{orgId}/facilities/slots': {
+      get: {
+        tags: ['Shared Facilities'],
+        summary: 'List active shared facility slots and user reservation status (Guardian hard-blocked)',
+        responses: { '200': { description: 'Facility slots' } },
+      },
+      post: {
+        tags: ['Shared Facilities'],
+        summary: 'Create a reservable facility slot for a branch (Owner/Manager only)',
+        responses: { '201': { description: 'Facility slot created' } },
+      },
+    },
+    '/organizations/{orgId}/facilities/slots/{slotId}/reserve': {
+      post: {
+        tags: ['Shared Facilities'],
+        summary: 'Reserve a shared facility slot using PostgreSQL FOR UPDATE row locking',
+        responses: { '200': { description: 'Slot reserved' }, '409': { description: 'Slot full or already reserved' } },
+      },
+    },
+    '/organizations/{orgId}/facilities/slots/{slotId}/cancel': {
+      post: {
+        tags: ['Shared Facilities'],
+        summary: 'Cancel caller active facility slot reservation',
+        responses: { '200': { description: 'Reservation cancelled' } },
+      },
+    },
+    '/organizations/{orgId}/laundry/vendors': {
+      get: {
+        tags: ['External Laundry'],
+        summary: 'List active branch laundry vendors (Guardian hard-blocked)',
+        responses: { '200': { description: 'Laundry vendors' } },
+      },
+      post: {
+        tags: ['External Laundry'],
+        summary: 'Create a branch laundry vendor with per-kg and heavy-item pricing (Owner/Manager only)',
+        responses: { '201': { description: 'Laundry vendor created' } },
+      },
+    },
+    '/organizations/{orgId}/laundry/orders': {
+      get: {
+        tags: ['External Laundry'],
+        summary: 'List laundry orders (self-scoped for Residents, branch-scoped for Staff, Guardian hard-blocked)',
+        responses: { '200': { description: 'Laundry orders' } },
+      },
+      post: {
+        tags: ['External Laundry'],
+        summary: 'Create a laundry order with BigInt cent pricing and server-derived payer identity',
+        responses: { '201': { description: 'Laundry order created' } },
+      },
+    },
+    '/organizations/{orgId}/laundry/orders/{orderId}': {
+      patch: {
+        tags: ['External Laundry'],
+        summary: 'Update laundry order lifecycle status (Owner/Manager only)',
+        responses: { '200': { description: 'Laundry order updated' } },
+      },
+    },
+    '/organizations/{orgId}/emergency/contacts': {
+      get: {
+        tags: ['Emergency SOS'],
+        summary: 'List branch reception, warden/manager, and local emergency contacts (Guardian hard-blocked)',
+        responses: { '200': { description: 'Emergency contacts' } },
+      },
+    },
+    '/organizations/{orgId}/emergency/sos': {
+      get: {
+        tags: ['Emergency SOS'],
+        summary: 'List SOS alerts (self-scoped for Residents, branch-scoped for Staff, Guardian hard-blocked)',
+        responses: { '200': { description: 'SOS alerts' } },
+      },
+      post: {
+        tags: ['Emergency SOS'],
+        summary: 'Dispatch SOS alert and notify branch wardens/managers/owners',
+        responses: { '201': { description: 'SOS alert dispatched' } },
+      },
+    },
+    '/organizations/{orgId}/emergency/sos/{alertId}': {
+      patch: {
+        tags: ['Emergency SOS'],
+        summary: 'Acknowledge or resolve an SOS alert (Warden/Manager/Owner)',
+        responses: { '200': { description: 'SOS alert updated' } },
+      },
+    },
   },
 } as const;

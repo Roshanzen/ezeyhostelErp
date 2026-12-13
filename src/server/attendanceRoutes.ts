@@ -3,6 +3,7 @@ import express, { type Response } from 'express';
 import { and, asc, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
+import { insertOneAndFetch, isDuplicateKeyError, updateOneAndFetch } from '../db/mysqlHelpers.ts';
 import {
   attendanceRecords,
   bedAllocations,
@@ -86,11 +87,7 @@ function sendValidationError(res: Response, error: z.ZodError) {
 
 function handleServerError(res: Response, error: unknown, fallbackMessage: string) {
   console.error(fallbackMessage, error);
-  const pgCode =
-    (error as { code?: string; cause?: { code?: string } })?.code ||
-    (error as { cause?: { code?: string } })?.cause?.code;
-
-  if (pgCode === '23505') {
+  if (isDuplicateKeyError(error)) {
     return res.status(409).json({
       error: {
         code: 'DUPLICATE_ATTENDANCE_RECORD',
@@ -533,7 +530,7 @@ attendanceRouter.put(
         const results = [];
         for (const entry of parsed.data.entries) {
           const residentProfileId = profileByUser.get(entry.residentUserId)!;
-          const [saved] = await tx
+          await tx
             .insert(attendanceRecords)
             .values({
               organizationId: orgId,
@@ -547,13 +544,7 @@ attendanceRouter.put(
               recordedByUserId: req.auth!.user.id,
               recordedByEmail: req.auth!.user.email,
             })
-            .onConflictDoUpdate({
-              target: [
-                attendanceRecords.organizationId,
-                attendanceRecords.residentUserId,
-                attendanceRecords.attendanceDate,
-                attendanceRecords.session,
-              ],
+            .onDuplicateKeyUpdate({
               set: {
                 branchId: branch.id,
                 residentProfileId,
@@ -563,9 +554,20 @@ attendanceRouter.put(
                 recordedByEmail: req.auth!.user.email,
                 updatedAt: new Date(),
               },
-            })
-            .returning();
-          results.push(saved);
+            });
+          const [saved] = await tx
+            .select()
+            .from(attendanceRecords)
+            .where(
+              and(
+                eq(attendanceRecords.organizationId, orgId),
+                eq(attendanceRecords.residentUserId, entry.residentUserId),
+                eq(attendanceRecords.attendanceDate, parsed.data.attendanceDate),
+                eq(attendanceRecords.session, parsed.data.session)
+              )
+            )
+            .limit(1);
+          if (saved) results.push(saved);
         }
         return results;
       });
@@ -871,24 +873,21 @@ attendanceRouter.post(
           validatedLeaveId = leave.id;
         }
 
-        const [created] = await tx
-          .insert(residentMovementLogs)
-          .values({
-            organizationId: orgId,
-            branchId: profile.branchId,
-            residentProfileId: profile.id,
-            residentUserId: profile.userId,
-            leaveRequestId: validatedLeaveId,
-            destination: parsed.data.destination,
-            purpose: parsed.data.purpose,
-            status: 'out',
-            departedAt,
-            expectedReturnAt: expectedReturnDate,
-            loggedOutByUserId: req.auth!.user.id,
-            loggedOutByEmail: req.auth!.user.email,
-            notes: parsed.data.notes || null,
-          })
-          .returning();
+        const created = await insertOneAndFetch(tx, residentMovementLogs, {
+          organizationId: orgId,
+          branchId: profile.branchId,
+          residentProfileId: profile.id,
+          residentUserId: profile.userId,
+          leaveRequestId: validatedLeaveId,
+          destination: parsed.data.destination,
+          purpose: parsed.data.purpose,
+          status: 'out',
+          departedAt,
+          expectedReturnAt: expectedReturnDate,
+          loggedOutByUserId: req.auth!.user.id,
+          loggedOutByEmail: req.auth!.user.email,
+          notes: parsed.data.notes || null,
+        });
 
         return { status: 201 as const, data: created, branchId: profile.branchId };
       });
@@ -987,18 +986,14 @@ attendanceRouter.post(
         }
 
         const now = new Date();
-        const [updated] = await tx
-          .update(residentMovementLogs)
-          .set({
-            status: 'returned',
-            returnedAt: now,
-            loggedInByUserId: req.auth!.user.id,
-            loggedInByEmail: req.auth!.user.email,
-            notes: parsed.data.notes ?? locked.notes,
-            updatedAt: now,
-          })
-          .where(eq(residentMovementLogs.id, locked.id))
-          .returning();
+        const updated = (await updateOneAndFetch(tx, residentMovementLogs, locked.id, {
+          status: 'returned',
+          returnedAt: now,
+          loggedInByUserId: req.auth!.user.id,
+          loggedInByEmail: req.auth!.user.email,
+          notes: parsed.data.notes ?? locked.notes,
+          updatedAt: now,
+        }))!;
 
         return { status: 200 as const, data: updated };
       });
@@ -1246,22 +1241,19 @@ attendanceRouter.post(
 
       const created = await db.transaction(async (tx) => {
         const leaveCode = generateLeaveCode();
-        const [inserted] = await tx
-          .insert(residentLeaveRequests)
-          .values({
-            organizationId: orgId,
-            branchId: profile.branchId,
-            residentProfileId: profile.id,
-            residentUserId: profile.userId,
-            leaveCode,
-            leaveType: parsed.data.leaveType,
-            startDate: parsed.data.startDate,
-            endDate: parsed.data.endDate,
-            destination: parsed.data.destination,
-            reason: parsed.data.reason,
-            status: 'pending',
-          })
-          .returning();
+        const inserted = await insertOneAndFetch(tx, residentLeaveRequests, {
+          organizationId: orgId,
+          branchId: profile.branchId,
+          residentProfileId: profile.id,
+          residentUserId: profile.userId,
+          leaveCode,
+          leaveType: parsed.data.leaveType,
+          startDate: parsed.data.startDate,
+          endDate: parsed.data.endDate,
+          destination: parsed.data.destination,
+          reason: parsed.data.reason,
+          status: 'pending',
+        });
 
         // Notify branch wardens/managers/owners ONLY — NEVER notify Guardians
         await notifyBranchWardensAndManagers(tx, {
@@ -1384,18 +1376,14 @@ attendanceRouter.post(
         }
 
         const now = new Date();
-        const [updated] = await tx
-          .update(residentLeaveRequests)
-          .set({
-            status: parsed.data.status,
-            reviewedByUserId: req.auth!.user.id,
-            reviewedByEmail: req.auth!.user.email,
-            reviewedAt: now,
-            reviewNotes: parsed.data.reviewNotes || null,
-            updatedAt: now,
-          })
-          .where(eq(residentLeaveRequests.id, locked.id))
-          .returning();
+        const updated = (await updateOneAndFetch(tx, residentLeaveRequests, locked.id, {
+          status: parsed.data.status,
+          reviewedByUserId: req.auth!.user.id,
+          reviewedByEmail: req.auth!.user.email,
+          reviewedAt: now,
+          reviewNotes: parsed.data.reviewNotes || null,
+          updatedAt: now,
+        }))!;
 
         // Notify ONLY the resident on staff approval/rejection — STRICTLY NEVER notify Guardians
         if (parsed.data.status === 'approved' || parsed.data.status === 'rejected') {
